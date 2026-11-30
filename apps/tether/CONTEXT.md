@@ -146,7 +146,7 @@ until the current lease is released, superseded by policy, or expires.
 
 Tether and external adapters publish a **Runtime Process Contract**, not a
 required supervisor. Operators may satisfy that contract with Docker, systemd,
-launchd, launchdawg, Kubernetes, a shell, or another process manager.
+launchd, svcs, Kubernetes, a shell, or another process manager.
 
 The **Runtime Process Contract** names and validates ordinary environment
 variables. Resolving secrets through 1Password, files, a platform secret store,
