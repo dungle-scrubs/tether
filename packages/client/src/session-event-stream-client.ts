@@ -1,4 +1,4 @@
-import { Effect, Either } from "effect";
+import { Effect, Result } from "effect";
 import WebSocket from "ws";
 
 import { resolveServiceAuthToken } from "./auth-token.js";
@@ -340,24 +340,24 @@ export class SessionEventStreamClient {
   private buildReconnectWithBackoff(
     initialDelayMs: number | null = null,
   ): Effect.Effect<void, never> {
-    return Effect.gen(this, function* () {
+    return Effect.gen({ self: this }, function* () {
       let attempt = 0;
       let delayMs = initialDelayMs ?? observerReconnectDelayMs(attempt, this.config);
       while (!this.stopped && this.pausedReason === null) {
         if (delayMs > 0) {
           yield* sleepUnrefEffect(delayMs);
         }
-        const opened = yield* Effect.either(
+        const opened = yield* Effect.result(
           Effect.tryPromise({
             catch: (error) => error,
             try: () => this.open(this.lastObservedSeq),
           }),
         );
-        if (Either.isRight(opened)) {
+        if (Result.isSuccess(opened)) {
           this.reconnectSuccessCount += 1;
           return;
         }
-        const error = opened.left;
+        const error = opened.failure;
         this.reconnectFailureCount += 1;
         this.emitError(error instanceof Error ? error : new Error("Observer reconnect failed"));
         attempt += 1;

@@ -1,4 +1,4 @@
-import { Cause, Effect, Fiber, Option, Runtime } from "effect";
+import { Effect, Fiber } from "effect";
 
 import { sleepUnrefEffect } from "./effect-runtime.js";
 import type { SessionEvent } from "./types.js";
@@ -51,7 +51,7 @@ export interface TaskClaimSweeperSessionService {
 export class TaskClaimSweeper {
   private readonly batchSize: number;
   private readonly intervalMs: number;
-  private fiber: Fiber.RuntimeFiber<void, never> | null = null;
+  private fiber: Fiber.Fiber<void, never> | null = null;
   private running: Promise<void> | null = null;
   private stopped = true;
   private scheduled = false;
@@ -106,7 +106,7 @@ export class TaskClaimSweeper {
    * Runs ticks until the sweeper is stopped or interrupted.
    */
   private loop(): Effect.Effect<void, never> {
-    return Effect.gen(this, function* () {
+    return Effect.gen({ self: this }, function* () {
       let delayMs = 0;
       while (!this.stopped) {
         this.scheduled = true;
@@ -143,15 +143,7 @@ export class TaskClaimSweeper {
         this.options.onEvents(result.events);
       }
     } catch (error) {
-      console.error(unwrapEffectFailure(error));
+      console.error(error);
     }
   }
-}
-
-/** Restores the service failure value that Effect.runPromise wraps for rejects. */
-function unwrapEffectFailure(error: unknown): unknown {
-  if (!Runtime.isFiberFailure(error)) {
-    return error;
-  }
-  return Option.getOrUndefined(Cause.failureOption(error[Runtime.FiberFailureCauseId])) ?? error;
 }

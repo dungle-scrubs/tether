@@ -23,6 +23,8 @@ interface FlowHarness {
   readonly completedTaskIds: string[];
   readonly debugMessages: string[];
   readonly executorCalls: number;
+  /** Executor invocations and debug messages in the order they happened. */
+  readonly order: string[];
   readonly failedFailures: Record<string, unknown>[];
   readonly refreshCalls: number;
   readonly releasedTaskIds: string[];
@@ -138,7 +140,7 @@ describe("participant task claim flow claim command rejection", () => {
 
     expect(Exit.isFailure(exit)).toBe(true);
     if (Exit.isFailure(exit)) {
-      const failure = Option.getOrThrow(Cause.failureOption(exit.cause));
+      const failure = Option.getOrThrow(Cause.findErrorOption(exit.cause));
       expect(failure).toBeInstanceOf(ParticipantTaskClaimRejectedError);
       const claimRejected = failure as ParticipantTaskClaimRejectedError;
       expect(claimRejected.taskId).toBe("task_1");
@@ -233,6 +235,30 @@ describe("participant task claim flow refresh scheduling", () => {
     expect(harness.completedTaskIds).toEqual(["task_1"]);
     expect(harness.debugMessages).toContain("task.claim_refresh_interval_clamped");
   });
+
+  it("starts the refresher before an executor that settles without a macrotask", async () => {
+    const harness = createHarness(new Date(Date.now() + 400).toISOString(), {
+      claimRefreshMs: 3_600_000,
+    });
+
+    await harness.run();
+
+    expect(harness.completedTaskIds).toEqual(["task_1"]);
+    expect(harness.debugMessages).toContain("task.claim_refresh_interval_clamped");
+  });
+
+  it("invokes the executor before the refresher's first log", async () => {
+    const harness = createHarness(new Date(Date.now() + 400).toISOString(), {
+      claimRefreshMs: 3_600_000,
+    });
+
+    await harness.run();
+
+    const executorIndex = harness.order.indexOf("executor");
+    const clampIndex = harness.order.indexOf("task.claim_refresh_interval_clamped");
+    expect(executorIndex).toBeGreaterThanOrEqual(0);
+    expect(clampIndex).toBeGreaterThan(executorIndex);
+  });
 });
 
 /** Builds a claim-flow harness whose claim mints the supplied deadline. */
@@ -241,11 +267,13 @@ function createHarness(claimExpiresAt: string | null, options: HarnessOptions = 
   const completedTaskIds: string[] = [];
   const failedFailures: Record<string, unknown>[] = [];
   const releasedTaskIds: string[] = [];
+  const order: string[] = [];
   let executorCalls = 0;
   let refreshCalls = 0;
   const claimedTask: TaskRecord = { ...createTaskFixture(), claimExpiresAt, claimId: "claim_1" };
   const executor: ParticipantTaskExecutor = async (executorContext) => {
     executorCalls += 1;
+    order.push("executor");
     if (options.executor) {
       return options.executor(executorContext);
     }
@@ -279,6 +307,7 @@ function createHarness(claimExpiresAt: string | null, options: HarnessOptions = 
   const logger: ParticipantTaskClaimFlowLogger = {
     debug: (_boundary, message) => {
       debugMessages.push(message);
+      order.push(message);
     },
   };
   const input: ParticipantTaskClaimFlowInput = {
@@ -299,6 +328,7 @@ function createHarness(claimExpiresAt: string | null, options: HarnessOptions = 
       return executorCalls;
     },
     failedFailures,
+    order,
     get refreshCalls() {
       return refreshCalls;
     },

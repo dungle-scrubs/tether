@@ -86,7 +86,7 @@ export function handleSessionSummaryHttpRoute(
     sendJson(input.response, 201, published);
     return true;
   }).pipe(
-    Effect.catchAll((error) => {
+    Effect.catch((error) => {
       const response = sessionSummaryFailureResponse(error);
       if (!response) {
         return Effect.fail(error);

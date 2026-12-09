@@ -289,7 +289,7 @@ export function createSessionTaskEffects(input: SessionTaskEffectsInput): Sessio
               : { taskGrantAuthMode: input.taskGrantAuthMode }),
           }),
         ).pipe(
-          Effect.catchAll((error) => {
+          Effect.catch((error) => {
             const denied = extractTaskGrantDenied(error);
             if (denied) {
               return Effect.succeed({
@@ -378,7 +378,7 @@ export function createSessionTaskEffects(input: SessionTaskEffectsInput): Sessio
             taskId: taskInput.taskId,
           }),
         ).pipe(
-          Effect.catchAll((error): Effect.Effect<never, SessionServiceFailure> => {
+          Effect.catch((error): Effect.Effect<never, SessionServiceFailure> => {
             if (error.cause instanceof ApprovalTargetManifestError) {
               input.observability.debug(operation, "approval.target_manifest.rejected", {
                 reason: error.cause.reason,
@@ -587,7 +587,7 @@ function createScheduledTaskEffect(
       objective: taskInput.objective,
     }).pipe(
       Effect.map((ensured) => ({ ensured, outcome: "ensured" as const })),
-      Effect.catchAll((error) => {
+      Effect.catch((error) => {
         // An unrelated task occupying the derived deterministic id is the same
         // caller-visible situation as a duplicate caller-supplied task id, so
         // it maps to the generic create's typed conflict result instead of an
@@ -694,7 +694,7 @@ export function mapTaskMutationRejection(
   effect: Effect.Effect<AppliedTaskMutationResult, SessionServiceFailure>,
 ): Effect.Effect<TaskMutationResult, SessionServiceFailure> {
   return effect.pipe(
-    Effect.catchAll((error): Effect.Effect<TaskMutationResult, SessionServiceFailure> => {
+    Effect.catch((error): Effect.Effect<TaskMutationResult, SessionServiceFailure> => {
       if (error instanceof TaskMutationRejectedError) {
         const result: TaskMutationResult = { events: [], status: "rejected", task: null };
         return Effect.succeed(result);
@@ -724,7 +724,7 @@ export function mapTaskClaimRefreshRejection(
   effect: Effect.Effect<AppliedTaskClaimRefreshResult, SessionServiceFailure>,
 ): Effect.Effect<TaskClaimRefreshResult, SessionServiceFailure> {
   return effect.pipe(
-    Effect.catchAll((error): Effect.Effect<TaskClaimRefreshResult, SessionServiceFailure> => {
+    Effect.catch((error): Effect.Effect<TaskClaimRefreshResult, SessionServiceFailure> => {
       if (error instanceof TaskClaimRefreshRejectedError) {
         const result: TaskClaimRefreshResult = { events: [], status: "rejected", task: null };
         return Effect.succeed(result);
@@ -780,7 +780,7 @@ export function mapTaskApprovalRejection(
   };
   return effect.pipe(
     Effect.map((result): TaskApprovalResult => result),
-    Effect.catchAll(recover),
+    Effect.catch(recover),
   );
 }
 

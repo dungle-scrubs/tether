@@ -197,13 +197,22 @@ export function buildParticipantTaskClaimFlow(
         return;
       }
 
-      yield* buildTaskClaimRefresh(client, logger, {
-        cancellation: input.cancellation,
-        claimExpiresAt,
-        claimId,
-        intervalMs: input.claimRefreshMs,
-        taskId: input.task.taskId,
-      }).pipe(Effect.forkScoped);
+      // The refresher starts after the executor is invoked but before the flow
+      // resumes, so it arms its timer even when the executor and completion
+      // settle without a macrotask. The child starts immediately and waits one
+      // microtask, which queues it ahead of the executor's settlement.
+      yield* Effect.promise(() => Promise.resolve()).pipe(
+        Effect.andThen(
+          buildTaskClaimRefresh(client, logger, {
+            cancellation: input.cancellation,
+            claimExpiresAt,
+            claimId,
+            intervalMs: input.claimRefreshMs,
+            taskId: input.task.taskId,
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      );
       if (shouldStop()) {
         debugTaskStop("task.cancelled_after_claim");
         return;
@@ -298,7 +307,7 @@ export function buildParticipantTaskClaimFlow(
       yield* Effect.tryPromise(() =>
         client.completeTask(input.task.taskId, execution.execution.result, claimId),
       ).pipe(
-        Effect.catchAll((error) =>
+        Effect.catch((error) =>
           Effect.sync(() => {
             logCompletionTransportFailed(logger, context, input.task.taskId, error);
           }),
@@ -462,7 +471,7 @@ function buildTaskClaimRefresh(
       const refreshOutcome = yield* Effect.tryPromise(() =>
         client.refreshTaskClaim(input.taskId, input.claimId),
       ).pipe(
-        Effect.catchAll((error) =>
+        Effect.catch((error) =>
           Effect.sync(() => {
             consecutiveFailures += 1;
             logger.debug("runTaskClaimFlow", "task.claim_refresh_failed", {

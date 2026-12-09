@@ -2,7 +2,7 @@ import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { URL } from "node:url";
 
-import { Effect, Fiber } from "effect";
+import { Effect, Fiber, Result } from "effect";
 import type { WebSocket } from "ws";
 import { WebSocketServer } from "ws";
 import type { z } from "zod";
@@ -545,7 +545,7 @@ function handleWebSocket(
           socket,
           data,
         ).pipe(
-          Effect.catchAll((error) =>
+          Effect.catch((error) =>
             Effect.sync(() =>
               safeSendWebSocketEnvelope(socket, {
                 error: error instanceof Error ? error.message : "Invalid message",
@@ -1042,7 +1042,7 @@ function handleWebSocketMessage(
       raw,
       commandContext,
     ).pipe(
-      Effect.catchAll((error) =>
+      Effect.catch((error) =>
         Effect.sync(() => {
           if (commandContext?.requestId) {
             sendCommandContextError(
@@ -1083,14 +1083,14 @@ function handleParsedWebSocketMessage(
       });
       return;
     }
-    const commandAuthority = yield* Effect.either(
+    const commandAuthority = yield* Effect.result(
       Effect.tryPromise({
         catch: (error) => error,
         try: authenticated.authorizeCommand,
       }),
     );
-    if (commandAuthority._tag === "Left") {
-      const reason = authErrorFromUnknown(commandAuthority.left);
+    if (Result.isFailure(commandAuthority)) {
+      const reason = authErrorFromUnknown(commandAuthority.failure);
       sendCommandContextError(socket, commandContext, "WebSocket command is not authorized", {
         category: "authorization_failed",
         reason,

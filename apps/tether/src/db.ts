@@ -246,16 +246,15 @@ export interface DatabasePool {
 /**
  * Effect service tag for the shared Postgres/Drizzle database pool.
  */
-export class DatabaseService extends Context.Tag("tether/Database")<
-  DatabaseService,
-  DatabasePool
->() {}
+export class DatabaseService extends Context.Service<DatabaseService, DatabasePool>()(
+  "tether/Database",
+) {}
 
 /**
  * Live database layer. It acquires the Postgres pool, applies generated Drizzle
  * migrations, and releases all connections when its Effect scope closes.
  */
-export const DatabaseLive = Layer.scoped(
+export const DatabaseLive = Layer.effect(
   DatabaseService,
   Effect.gen(function* () {
     const config = yield* ServerConfigService;
@@ -267,7 +266,7 @@ export const DatabaseLive = Layer.scoped(
     yield* Effect.tryPromise(() =>
       repairIncompleteSessionProjections(database.pool, { batchSize: 500 }),
     ).pipe(
-      Effect.catchAll(() =>
+      Effect.catch(() =>
         Effect.sync(() => {
           new ConsoleStructuredLogger().log({
             at: new Date().toISOString(),
