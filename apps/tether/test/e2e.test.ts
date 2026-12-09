@@ -7902,15 +7902,33 @@ e2e("tether e2e", () => {
   });
 
   it("lets a connected participant claim explicitly released work without reconnecting", async () => {
+    // The shared app's 200 ms claim lease can expire under machine load before
+    // the runtime's first refresh. This test is about picking up released work,
+    // not lease timing, so it runs on an app whose claims outlive the test.
+    const leaseApp = createAppServer(currentPool(), {
+      auth: e2eAuthOptions,
+      sessionService: {
+        controlEpochEnforcement: false,
+        taskClaimLeaseTtlMs: 60_000,
+        wsControlLeaseTtlMs: 1_000,
+      },
+      taskClaimSweeper: { intervalMs: 0 },
+    });
+    const leaseBaseUrl = `http://127.0.0.1:${await leaseApp.listen(0)}`;
+    onTestFinished(() => leaseApp.close());
     const session = await createSession();
     const controller = {
       instanceId: "inst_release_controller_e2e",
       participantId: "part_release_controller_e2e",
     };
-    const claimed = await createClaimedTask(
-      session.sessionId,
-      "release to live runtime",
-      controller,
+    const created = await request<TaskResponse>(`/sessions/${session.sessionId}/tasks`, {
+      body: { kind: "software_dev", objective: "release to live runtime" },
+      method: "POST",
+    });
+    const claimed = await requestFrom<TaskResponse>(
+      leaseBaseUrl,
+      `/sessions/${session.sessionId}/tasks/${created.task.taskId}/claim`,
+      { body: controller, method: "POST" },
     );
     const preReleaseEvents = await request<EventsResponse>(
       `/sessions/${session.sessionId}/events?after=0`,
@@ -7928,7 +7946,7 @@ e2e("tether e2e", () => {
       instanceId: "inst_release_runtime_e2e",
       participantId: "part_release_runtime_e2e",
       runtimeKind: "codex",
-      serviceUrl: baseUrl,
+      serviceUrl: leaseBaseUrl,
       sessionId: session.sessionId,
     });
     const loop = client.runClaimableTasks({
@@ -7940,7 +7958,8 @@ e2e("tether e2e", () => {
 
     try {
       await waitForAsync(async () => client.debugInfo().eventHandlerCount === 1);
-      await request<TaskResponse>(
+      await requestFrom<TaskResponse>(
+        leaseBaseUrl,
         `/sessions/${session.sessionId}/tasks/${claimed.task.taskId}/release`,
         {
           body: { ...controller, claimId: claimed.task.claimId },
