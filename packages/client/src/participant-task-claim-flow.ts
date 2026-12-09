@@ -203,7 +203,9 @@ export function buildParticipantTaskClaimFlow(
         claimId,
         intervalMs: input.claimRefreshMs,
         taskId: input.task.taskId,
-      }).pipe(Effect.forkScoped);
+        // Start the refresher before the flow continues, so it arms its timer
+        // even when the executor and completion settle without a macrotask.
+      }).pipe(Effect.forkScoped({ startImmediately: true }));
       if (shouldStop()) {
         debugTaskStop("task.cancelled_after_claim");
         return;

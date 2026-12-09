@@ -233,6 +233,17 @@ describe("participant task claim flow refresh scheduling", () => {
     expect(harness.completedTaskIds).toEqual(["task_1"]);
     expect(harness.debugMessages).toContain("task.claim_refresh_interval_clamped");
   });
+
+  it("starts the refresher before an executor that settles without a macrotask", async () => {
+    const harness = createHarness(new Date(Date.now() + 400).toISOString(), {
+      claimRefreshMs: 3_600_000,
+    });
+
+    await harness.run();
+
+    expect(harness.completedTaskIds).toEqual(["task_1"]);
+    expect(harness.debugMessages).toContain("task.claim_refresh_interval_clamped");
+  });
 });
 
 /** Builds a claim-flow harness whose claim mints the supplied deadline. */

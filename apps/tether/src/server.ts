@@ -1,6 +1,6 @@
 import { Effect, Fiber, Layer } from "effect";
 
-import { ServerConfigLive } from "./config.js";
+import { processEnvConfigProvider, ServerConfigLive } from "./config.js";
 import { DatabaseMigrationError, projectDatabaseMigrationFailure } from "./database-migration.js";
 import { DatabaseLive } from "./db.js";
 import { AppServerLive } from "./http.js";
@@ -10,6 +10,7 @@ const ServerLive = AppServerLive.pipe(
   Layer.provide(SessionServiceEffectLive),
   Layer.provide(DatabaseLive),
   Layer.provide(ServerConfigLive),
+  Layer.provide(processEnvConfigProvider),
 );
 
 /**

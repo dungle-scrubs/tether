@@ -208,7 +208,10 @@ export const serverConfigDescriptor = Config.all({
 }).pipe(mapAttempt(normalizeServerConfig));
 
 /**
- * Loads server configuration through Effect's ConfigProvider service.
+ * Loads server configuration through Effect's ConfigProvider service. Effect
+ * 4's default provider treats an empty value as unset; the server installs
+ * {@link processEnvConfigProvider} so an empty value stays present, as Effect 3's
+ * default provider kept it.
  */
 export const readConfigEffect: Effect.Effect<ServerConfig> = serverConfigDescriptor.pipe(
   Effect.orDie,
@@ -233,11 +236,17 @@ export function serverConfigLayerFromEnv(env: NodeJS.ProcessEnv): Layer.Layer<Se
 }
 
 /**
- * Live server configuration layer backed by process.env.
+ * Live server configuration layer. It reads the enclosing ConfigProvider, so a
+ * caller can supply its own; the server supplies {@link processEnvConfigProvider}.
  */
-export const ServerConfigLive = Layer.effect(
-  ServerConfigService,
-  Effect.suspend(() => readConfigEffectFromEnv(process.env)),
+export const ServerConfigLive = Layer.effect(ServerConfigService, readConfigEffect);
+
+/**
+ * ConfigProvider layer over process.env that keeps empty values present, read
+ * when the layer is built.
+ */
+export const processEnvConfigProvider = ConfigProvider.layer(
+  Effect.sync(() => configProviderFromEnv(process.env)),
 );
 
 /**
