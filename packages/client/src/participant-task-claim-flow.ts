@@ -197,15 +197,22 @@ export function buildParticipantTaskClaimFlow(
         return;
       }
 
-      yield* buildTaskClaimRefresh(client, logger, {
-        cancellation: input.cancellation,
-        claimExpiresAt,
-        claimId,
-        intervalMs: input.claimRefreshMs,
-        taskId: input.task.taskId,
-        // Start the refresher before the flow continues, so it arms its timer
-        // even when the executor and completion settle without a macrotask.
-      }).pipe(Effect.forkScoped({ startImmediately: true }));
+      // The refresher starts after the executor is invoked but before the flow
+      // resumes, so it arms its timer even when the executor and completion
+      // settle without a macrotask. The child starts immediately and waits one
+      // microtask, which queues it ahead of the executor's settlement.
+      yield* Effect.promise(() => Promise.resolve()).pipe(
+        Effect.andThen(
+          buildTaskClaimRefresh(client, logger, {
+            cancellation: input.cancellation,
+            claimExpiresAt,
+            claimId,
+            intervalMs: input.claimRefreshMs,
+            taskId: input.task.taskId,
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      );
       if (shouldStop()) {
         debugTaskStop("task.cancelled_after_claim");
         return;

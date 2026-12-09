@@ -18,9 +18,12 @@ This reaches callers of:
   `sessionId` and `cause`) or when releasing or failing the task does not reach
   the server. That transport failure is now Effect's `UnknownError` with the
   original error in `cause`, instead of `UnknownException`.
-- The WebSocket command methods, such as `appendEvent`, when building or
-  sending the command throws. Typed command errors already rejected unwrapped
-  and are unchanged.
+- The WebSocket command methods, such as `appendEvent`, when building the
+  command throws. Send failures and typed command errors already rejected
+  unwrapped and are unchanged.
+- `ParticipantRuntimeClient.reconnect` and `SessionEventStreamClient.reconnect`,
+  and the automatic reconnect after an unexpected close, when a callback such as
+  `onError` throws during the reconnect loop.
 
 Transport failures the claim flow recovers from still resolve it and log the
 same debug events: `task.setup_failed_before_executor`,
