@@ -1,5 +1,68 @@
 # @dungle-scrubs/tether-client
 
+## 1.3.0
+
+### Minor Changes
+
+- 482d69c: The client now runs on Effect 4 (`effect@^4.2.1`) instead of Effect 3. Its
+  exported types are unchanged.
+
+  Effect 4 has no `FiberFailure` wrapper, so a client promise that used to reject
+  with one now rejects with the underlying error or defect. Before, the rejection's
+  `name` read `(FiberFailure) <name>`, `instanceof` checks on the original class
+  failed and its own fields were absent; now the original error arrives as is.
+  This reaches callers of:
+
+  - `runParticipantRuntime` and `ParticipantRuntimeClient.runClaimableTasks`,
+    when the task loop fails.
+  - `ParticipantRuntimeClient.runTaskClaimFlow`, when a claim is rejected (a
+    `ParticipantTaskClaimRejectedError` with its `taskId`, `participantId`,
+    `sessionId` and `cause`) or when releasing or failing the task does not reach
+    the server. That transport failure is now Effect's `UnknownError` with the
+    original error in `cause`, instead of `UnknownException`.
+  - The WebSocket command methods, such as `appendEvent`, when building the
+    command throws. Send failures and typed command errors already rejected
+    unwrapped and are unchanged.
+  - `ParticipantRuntimeClient.reconnect` and `SessionEventStreamClient.reconnect`,
+    and the automatic reconnect after an unexpected close, when a callback such as
+    `onError` throws during the reconnect loop.
+
+  Transport failures the claim flow recovers from still resolve it and log the
+  same debug events: `task.setup_failed_before_executor`,
+  `task.claim_refresh_failed` and `task.completion_transport_failed`. The `error`
+  field in those events now reads `An error occurred in Effect.tryPromise` instead
+  of `An unknown error occurred in Effect.tryPromise`.
+
+- 31e98bf: Close four gaps in the REST participant clients:
+
+  - `RestParticipantControlClient.invalidate` now clears the current context when
+    the snapshot names the same generation (acquisition id and control epoch),
+    including a snapshot taken before a renewal. Previously it returned `true`
+    and left the renewed context in place.
+  - New `requestTimeoutMs` option (default 10,000 ms, clamped to 100..60,000 ms)
+    bounds each acquire, renew and release request, including the response body.
+    A timeout fails as `TRANSPORT`, so acquisitions retry, renewals recover and
+    releases count as uncertain, as for any other transport failure.
+  - New `onRenewalFailure` and `onControlLost` callbacks report each failed
+    background renewal and each context the client clears other than by
+    `release()` or `stop()`. A throwing callback is traced and ignored.
+  - `RestParticipantTaskClient.createTask` sends an optional `schedule` identity.
+
+- a651add: A task conflict carries its reason, and tasks can be cancelled:
+
+  - A `CLAIM_CONFLICT` from `RestParticipantTaskClient` now carries
+    `conflictReason`: `CONTROL_CONFLICT` or `CONTROL_EPOCH_STALE` when the server
+    refused the caller's control lease, a task-identity reason when it refused a
+    create, and `null` when the 409 body names no known code or cannot be read
+    within 4096 bytes and two seconds. The `code` is unchanged, and a 409 still
+    settles promptly.
+  - New `isControlConflict(error)` is true exactly for the control-lease reasons,
+    so a caller knows to take control again. A false result does not prove the
+    task's state refused the call: treat a `null` reason as unknown.
+  - New `RestParticipantTaskClient.cancelTask(sessionId, taskId, { controlEpoch,
+reason })` cancels a task that is not yet terminal and resolves with the
+    cancelled record.
+
 ## 1.2.1
 
 ### Patch Changes
