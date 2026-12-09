@@ -7,7 +7,7 @@ import {
   createBrowserPairingRequestSchema,
   exchangeBrowserPairingRequestSchema,
 } from "@dungle-scrubs/tether-protocol";
-import { Effect } from "effect";
+import { Effect, Result } from "effect";
 
 import {
   BrowserPairingError,
@@ -112,7 +112,7 @@ export function handleBrowserPairingHttpRoute(
         maxBytes: input.maxBodyBytes,
         routeName: browserPairingHttpRoutes.create.name,
       });
-      const result = yield* Effect.either(
+      const result = yield* Effect.result(
         Effect.tryPromise({
           catch: (error) => error,
           try: () =>
@@ -123,11 +123,11 @@ export function handleBrowserPairingHttpRoute(
             }),
         }),
       );
-      if (result._tag === "Left") {
-        sendPairingError(input.response, result.left);
+      if (Result.isFailure(result)) {
+        sendPairingError(input.response, result.failure);
         return true;
       }
-      sendJson(input.response, 201, browserPairingCreateResponseSchema.parse(result.right));
+      sendJson(input.response, 201, browserPairingCreateResponseSchema.parse(result.success));
       return true;
     }
     const requestId = exchangeMatch?.groups?.requestId;
@@ -139,7 +139,7 @@ export function handleBrowserPairingHttpRoute(
       maxBytes: input.maxBodyBytes,
       routeName: browserPairingHttpRoutes.exchange.name,
     });
-    const result = yield* Effect.either(
+    const result = yield* Effect.result(
       Effect.tryPromise({
         catch: (error) => error,
         try: () =>
@@ -149,20 +149,20 @@ export function handleBrowserPairingHttpRoute(
           }),
       }),
     );
-    if (result._tag === "Left") {
-      sendPairingError(input.response, result.left);
+    if (Result.isFailure(result)) {
+      sendPairingError(input.response, result.failure);
       return true;
     }
-    input.response.setHeader("set-cookie", serializeBrowserSessionCookie(result.right));
+    input.response.setHeader("set-cookie", serializeBrowserSessionCookie(result.success));
     sendJson(
       input.response,
       200,
       browserPairingExchangeResponseSchema.parse({
-        csrfToken: result.right.csrfToken,
-        expiresAt: result.right.expiresAt,
-        grantJti: result.right.grantJti,
-        scope: result.right.scope,
-        status: result.right.status,
+        csrfToken: result.success.csrfToken,
+        expiresAt: result.success.expiresAt,
+        grantJti: result.success.grantJti,
+        scope: result.success.scope,
+        status: result.success.status,
       }),
     );
     return true;

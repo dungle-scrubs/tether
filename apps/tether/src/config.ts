@@ -59,10 +59,53 @@ export interface ServerConfig {
 /**
  * Effect service tag for process-level server configuration.
  */
-export class ServerConfigService extends Context.Tag("tether/ServerConfig")<
-  ServerConfigService,
-  ServerConfig
->() {}
+export class ServerConfigService extends Context.Service<ServerConfigService, ServerConfig>()(
+  "tether/ServerConfig",
+) {}
+
+/**
+ * Applies a parser that throws to a config value, reporting the thrown message
+ * as a ConfigError so startup fails with the parser's own wording.
+ */
+function mapAttempt<A, B>(parse: (value: A) => B): (self: Config.Config<A>) => Config.Config<B> {
+  return Config.mapEffect((value: A) =>
+    Effect.try({
+      catch: (error) =>
+        new Config.ConfigError(
+          new ConfigProvider.SourceError({
+            cause: error,
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+      try: () => parse(value),
+    }),
+  );
+}
+
+/**
+ * Reads an integer with the rule Effect 3's Config.integer applied, Number(text)
+ * then an integer check, so blank, padded and hex values keep the meaning the
+ * service has always given them.
+ */
+function integerConfig(name: string): Config.Config<number> {
+  return Config.String(name).pipe(
+    mapAttempt((text) => {
+      const value = Number(text);
+      if (!Number.isInteger(value)) {
+        throw new Error(`${name} must be an integer`);
+      }
+      return value;
+    }),
+  );
+}
+
+/**
+ * Builds the config provider for an explicit environment map. Empty values stay
+ * present, as they were under Effect 3, so each parser sees what was set.
+ */
+function configProviderFromEnv(env: NodeJS.ProcessEnv): ConfigProvider.ConfigProvider {
+  return ConfigProvider.fromEnv({ env: definedEnvEntries(env), preserveEmptyStrings: true });
+}
 
 /**
  * Effect config descriptor for live server settings. Invalid scheduler values
@@ -70,31 +113,30 @@ export class ServerConfigService extends Context.Tag("tether/ServerConfig")<
  * contract used by readConfig.
  */
 export const serverConfigDescriptor = Config.all({
-  authAcceptedSigningSecrets: Config.string("AUTH_ACCEPTED_SIGNING_SECRETS").pipe(
+  authAcceptedSigningSecrets: Config.String("AUTH_ACCEPTED_SIGNING_SECRETS").pipe(
     Config.orElse(() => Config.succeed("{}")),
-    Config.mapAttempt(parseAuthAcceptedSigningSecrets),
+    mapAttempt(parseAuthAcceptedSigningSecrets),
   ),
-  authAllowLegacyTokens: Config.string("AUTH_ALLOW_LEGACY_TOKENS").pipe(
+  authAllowLegacyTokens: Config.String("AUTH_ALLOW_LEGACY_TOKENS").pipe(
     Config.orElse(() => Config.succeed("")),
-    Config.mapAttempt(parseAuthAllowLegacyTokens),
+    mapAttempt(parseAuthAllowLegacyTokens),
   ),
-  authIssuer: Config.string("AUTH_ISSUER").pipe(Config.orElse(() => Config.succeed(""))),
-  authMode: Config.literal(
-    "required",
-    "disabled",
-  )("AUTH_MODE").pipe(Config.orElse(() => Config.succeed(defaultAuthMode as AuthMode))),
-  authSigningKid: Config.string("AUTH_SIGNING_KID").pipe(
+  authIssuer: Config.String("AUTH_ISSUER").pipe(Config.orElse(() => Config.succeed(""))),
+  authMode: Config.Literals(["required", "disabled"], "AUTH_MODE").pipe(
+    Config.orElse(() => Config.succeed(defaultAuthMode as AuthMode)),
+  ),
+  authSigningKid: Config.String("AUTH_SIGNING_KID").pipe(
     Config.orElse(() => Config.succeed(defaultAuthSigningKid)),
   ),
-  authSigningSecret: Config.string("AUTH_SIGNING_SECRET").pipe(
+  authSigningSecret: Config.String("AUTH_SIGNING_SECRET").pipe(
     Config.orElse(() => Config.succeed("")),
   ),
-  controlEpochEnforcement: Config.string("CONTROL_EPOCH_ENFORCEMENT").pipe(
+  controlEpochEnforcement: Config.String("CONTROL_EPOCH_ENFORCEMENT").pipe(
     Config.orElse(() => Config.succeed("")),
-    Config.mapAttempt(parseBooleanFlag),
+    mapAttempt(parseBooleanFlag),
   ),
   databasePoolMax: positiveIntegerConfig("DATABASE_POOL_MAX", defaultDatabasePoolMax),
-  databaseUrl: Config.string("DATABASE_URL").pipe(Config.orElse(() => Config.succeed(""))),
+  databaseUrl: Config.String("DATABASE_URL").pipe(Config.orElse(() => Config.succeed(""))),
   eventFanoutCatchUpPollMs: nonNegativeIntegerConfig(
     "EVENT_FANOUT_CATCH_UP_MS",
     defaultEventFanoutCatchUpPollMs,
@@ -103,7 +145,7 @@ export const serverConfigDescriptor = Config.all({
     "EVENT_FANOUT_CATCH_UP_STALE_MS",
     defaultEventFanoutCatchUpStaleMs,
   ),
-  port: Config.integer("PORT").pipe(Config.orElse(() => Config.succeed(defaultPort))),
+  port: integerConfig("PORT").pipe(Config.orElse(() => Config.succeed(defaultPort))),
   resourceLimits: Config.all({
     eventFanoutBatchLimit: positiveIntegerConfig(
       "EVENT_FANOUT_BATCH_LIMIT",
@@ -154,16 +196,16 @@ export const serverConfigDescriptor = Config.all({
       defaultResourceLimits.wsReplayMaxEvents,
     ),
   }),
-  runtimeTopology: Config.string("RUNTIME_TOPOLOGY").pipe(
+  runtimeTopology: Config.String("RUNTIME_TOPOLOGY").pipe(
     Config.orElse(() => Config.succeed("")),
-    Config.mapAttempt(parseRequiredRuntimeTopology),
+    mapAttempt(parseRequiredRuntimeTopology),
   ),
   taskClaimSweepBatchSize: positiveIntegerConfig(
     "TASK_CLAIM_SWEEP_BATCH_SIZE",
     defaultTaskClaimSweepBatchSize,
   ),
   taskClaimSweepMs: nonNegativeIntegerConfig("TASK_CLAIM_SWEEP_MS", defaultTaskClaimSweepMs),
-}).pipe(Config.mapAttempt(normalizeServerConfig));
+}).pipe(mapAttempt(normalizeServerConfig));
 
 /**
  * Loads server configuration through Effect's ConfigProvider service.
@@ -177,7 +219,9 @@ export const readConfigEffect: Effect.Effect<ServerConfig> = serverConfigDescrip
  * ConfigProvider machinery.
  */
 export function readConfigEffectFromEnv(env: NodeJS.ProcessEnv): Effect.Effect<ServerConfig> {
-  return readConfigEffect.pipe(Effect.withConfigProvider(ConfigProvider.fromMap(toConfigMap(env))));
+  return readConfigEffect.pipe(
+    Effect.provideService(ConfigProvider.ConfigProvider, configProviderFromEnv(env)),
+  );
 }
 
 /**
@@ -191,7 +235,10 @@ export function serverConfigLayerFromEnv(env: NodeJS.ProcessEnv): Layer.Layer<Se
 /**
  * Live server configuration layer backed by process.env.
  */
-export const ServerConfigLive = Layer.effect(ServerConfigService, readConfigEffect);
+export const ServerConfigLive = Layer.effect(
+  ServerConfigService,
+  Effect.suspend(() => readConfigEffectFromEnv(process.env)),
+);
 
 /**
  * Reads process-level server configuration.
@@ -377,10 +424,12 @@ function parseAuthAcceptedSigningSecrets(value: string): Readonly<Record<string,
  * falls back on missing, parse, or validation failures.
  */
 function nonNegativeIntegerConfig(name: string, fallback: number): Config.Config<number> {
-  return Config.integer(name).pipe(
-    Config.validate({
-      message: `${name} must be a non-negative integer`,
-      validation: (value) => value >= 0,
+  return integerConfig(name).pipe(
+    mapAttempt((value) => {
+      if (value < 0) {
+        throw new Error(`${name} must be a non-negative integer`);
+      }
+      return value;
     }),
     Config.orElse(() => Config.succeed(fallback)),
   );
@@ -391,25 +440,24 @@ function nonNegativeIntegerConfig(name: string, fallback: number): Config.Config
  * back on missing, parse, or validation failures.
  */
 function positiveIntegerConfig(name: string, fallback: number): Config.Config<number> {
-  return Config.integer(name).pipe(
-    Config.validate({
-      message: `${name} must be a positive integer`,
-      validation: (value) => value > 0,
+  return integerConfig(name).pipe(
+    mapAttempt((value) => {
+      if (value <= 0) {
+        throw new Error(`${name} must be a positive integer`);
+      }
+      return value;
     }),
     Config.orElse(() => Config.succeed(fallback)),
   );
 }
 
-/**
- * Converts Node's optional environment map to the flat map required by
- * ConfigProvider.fromMap.
- */
-function toConfigMap(env: NodeJS.ProcessEnv): Map<string, string> {
+/** Drops unset keys from Node's optional environment map. */
+function definedEnvEntries(env: NodeJS.ProcessEnv): Record<string, string> {
   const entries = Object.entries(env).filter((entry): entry is [string, string] => {
     const [, value] = entry;
     return value !== undefined;
   });
-  return new Map(entries);
+  return Object.fromEntries(entries);
 }
 
 /**

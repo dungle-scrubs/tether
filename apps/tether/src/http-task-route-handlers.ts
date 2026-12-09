@@ -595,7 +595,7 @@ function handleScheduledTaskCreate(
         });
         return true;
       }),
-      Effect.catchAll((error) => {
+      Effect.catch((error) => {
         const occupant = scheduledRunIdentityConflictFromUnknown(error);
         if (occupant) {
           return Effect.sync(() => {

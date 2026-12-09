@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { Effect, Either } from "effect";
+import { Effect, Result } from "effect";
 import WebSocket from "ws";
 import { resolveServiceAuthToken } from "./auth-token.js";
 import { sleepUnrefEffect } from "./effect-timing.js";
@@ -1292,7 +1292,7 @@ export class ParticipantRuntimeClient {
   private buildReconnectWithBackoff(
     initialDelayMs: number | null = null,
   ): Effect.Effect<void, never> {
-    return Effect.gen(this, function* () {
+    return Effect.gen({ self: this }, function* () {
       const carried = this.restReplay ? this.recoveryFailureCount : 0;
       const offset = recoveryDelayIndex(carried);
       let attempt = 0;
@@ -1302,17 +1302,17 @@ export class ParticipantRuntimeClient {
           yield* sleepUnrefEffect(delayMs);
         }
         if (this.stopped || this.pausedReason !== null) return;
-        const opened = yield* Effect.either(
+        const opened = yield* Effect.result(
           Effect.tryPromise({
             catch: (error) => error,
             try: () => this.openTransport(this.lastHandledSeq),
           }),
         );
-        if (Either.isRight(opened)) {
+        if (Result.isSuccess(opened)) {
           this.reconnectSuccessCount += 1;
           return;
         }
-        const error = opened.left;
+        const error = opened.failure;
         this.reconnectFailureCount += 1;
         if (this.restReplay) this.recordRecoveryFailure();
         this.emitError(error instanceof Error ? error : new Error("Reconnect failed"));
@@ -1951,11 +1951,11 @@ export class ParticipantRuntimeClient {
   private async sendCommand(
     buildCommand: (requestId: string) => WebSocketCommandMessage,
   ): Promise<CommandResultEnvelope> {
-    const result = await Effect.runPromise(Effect.either(this.buildCommandRequest(buildCommand)));
-    if (Either.isLeft(result)) {
-      throw result.left;
+    const result = await Effect.runPromise(Effect.result(this.buildCommandRequest(buildCommand)));
+    if (Result.isFailure(result)) {
+      throw result.failure;
     }
-    return result.right;
+    return result.success;
   }
 
   /**
@@ -1966,7 +1966,7 @@ export class ParticipantRuntimeClient {
     buildCommand: (requestId: string) => WebSocketCommandMessage,
   ): Effect.Effect<CommandResultEnvelope, Error> {
     const requestId = `req_${randomUUID()}`;
-    return Effect.async<CommandResultEnvelope, Error>((resume) => {
+    return Effect.callback<CommandResultEnvelope, Error>((resume) => {
       const command = buildCommand(requestId);
       const commandContext = readCommandContext(command, requestId);
       const resolve = (result: CommandResultEnvelope): void => {

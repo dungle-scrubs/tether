@@ -112,10 +112,10 @@ export {
 /**
  * Effect service tag for the durable session service boundary.
  */
-export class SessionServiceEffectService extends Context.Tag("tether/SessionServiceEffect")<
+export class SessionServiceEffectService extends Context.Service<
   SessionServiceEffectService,
   SessionServiceEffect
->() {}
+>()("tether/SessionServiceEffect") {}
 
 /**
  * Live Effect-native session service layer backed by the shared database pool.

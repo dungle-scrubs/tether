@@ -168,7 +168,7 @@ export class SessionEventFanout {
   private readonly sessionCatchUp = new Map<string, SessionCatchUpState>();
   private runningCatchUp: Promise<void> | null = null;
   private processing: Promise<void> = Promise.resolve();
-  private catchUpFiber: Fiber.RuntimeFiber<void, never> | null = null;
+  private catchUpFiber: Fiber.Fiber<void, never> | null = null;
   private started = false;
   private stopped = true;
 
@@ -370,7 +370,7 @@ export class SessionEventFanout {
    * Polls durable events until the fanout is stopped or interrupted.
    */
   private catchUpLoop(): Effect.Effect<void, never> {
-    return Effect.gen(this, function* () {
+    return Effect.gen({ self: this }, function* () {
       while (!this.stopped) {
         yield* sleepUnrefEffect(this.catchUpPollIntervalMs);
         if (this.stopped) {

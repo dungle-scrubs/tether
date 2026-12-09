@@ -298,7 +298,7 @@ export function buildParticipantTaskClaimFlow(
       yield* Effect.tryPromise(() =>
         client.completeTask(input.task.taskId, execution.execution.result, claimId),
       ).pipe(
-        Effect.catchAll((error) =>
+        Effect.catch((error) =>
           Effect.sync(() => {
             logCompletionTransportFailed(logger, context, input.task.taskId, error);
           }),
@@ -462,7 +462,7 @@ function buildTaskClaimRefresh(
       const refreshOutcome = yield* Effect.tryPromise(() =>
         client.refreshTaskClaim(input.taskId, input.claimId),
       ).pipe(
-        Effect.catchAll((error) =>
+        Effect.catch((error) =>
           Effect.sync(() => {
             consecutiveFailures += 1;
             logger.debug("runTaskClaimFlow", "task.claim_refresh_failed", {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { Cause, Effect, Option, Runtime } from "effect";
+import { Effect } from "effect";
 
 import { type ControlEpochStaleError, isControlEpochStaleError } from "./control-epoch.js";
 import { TaskGrantDeniedError } from "./auth/task-grants-policy.js";
@@ -56,7 +56,7 @@ export function catchAtomicEpochStale<TValue>(
   effect: Effect.Effect<TValue, SessionServiceFailure>,
 ): Effect.Effect<TValue | ControlEpochStaleResult, SessionServiceFailure> {
   return effect.pipe(
-    Effect.catchAll((error) => {
+    Effect.catch((error) => {
       const stale = extractControlEpochStale(error);
       if (stale) {
         const result: ControlEpochStaleResult = {
@@ -81,7 +81,7 @@ export function createSessionTraceEffect(observability: ModuleObservability) {
     summarize?: (value: TValue) => Record<string, unknown>,
   ): Effect.Effect<TValue, TError> =>
     Effect.tryPromise({
-      catch: unwrapEffectFailure<TError>,
+      catch: (error) => error as TError,
       try: () =>
         observability.traceBoundary(operation, input, () => Effect.runPromise(action), summarize),
     });
@@ -139,16 +139,4 @@ export function assertBroadcastEventsWithObservability(
  */
 export function newEventSourceId(): string {
   return `src_${randomUUID()}`;
-}
-
-/**
- * Restores the original typed Effect failure from the FiberFailure thrown by
- * Effect.runPromise inside the Promise-based trace boundary.
- */
-function unwrapEffectFailure<TError>(cause: unknown): TError {
-  if (!Runtime.isFiberFailure(cause)) {
-    return cause as TError;
-  }
-  return (Option.getOrUndefined(Cause.failureOption(cause[Runtime.FiberFailureCauseId])) ??
-    cause) as TError;
 }

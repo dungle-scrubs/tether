@@ -138,7 +138,7 @@ describe("participant task claim flow claim command rejection", () => {
 
     expect(Exit.isFailure(exit)).toBe(true);
     if (Exit.isFailure(exit)) {
-      const failure = Option.getOrThrow(Cause.failureOption(exit.cause));
+      const failure = Option.getOrThrow(Cause.findErrorOption(exit.cause));
       expect(failure).toBeInstanceOf(ParticipantTaskClaimRejectedError);
       const claimRejected = failure as ParticipantTaskClaimRejectedError;
       expect(claimRejected.taskId).toBe("task_1");

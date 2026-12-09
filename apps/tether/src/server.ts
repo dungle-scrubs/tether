@@ -1,4 +1,4 @@
-import { Cause, Effect, Fiber, Layer, Option, Runtime } from "effect";
+import { Effect, Fiber, Layer } from "effect";
 
 import { ServerConfigLive } from "./config.js";
 import { DatabaseMigrationError, projectDatabaseMigrationFailure } from "./database-migration.js";
@@ -50,22 +50,13 @@ main().catch((error: unknown) => {
   process.exit(1);
 });
 
-/** Finds a recognized migration failure through Effect and Error cause wrappers. */
+/** Finds a recognized migration failure through Error cause wrappers. */
 function findDatabaseMigrationError(error: unknown): DatabaseMigrationError | null {
-  const failure = unwrapEffectFailure(error);
-  if (failure instanceof DatabaseMigrationError) {
-    return failure;
-  }
-  if (failure instanceof Error && failure.cause !== undefined) {
-    return findDatabaseMigrationError(failure.cause);
-  }
-  return null;
-}
-
-/** Restores the typed failure value wrapped by Effect's Promise runtime. */
-function unwrapEffectFailure(error: unknown): unknown {
-  if (!Runtime.isFiberFailure(error)) {
+  if (error instanceof DatabaseMigrationError) {
     return error;
   }
-  return Option.getOrUndefined(Cause.failureOption(error[Runtime.FiberFailureCauseId])) ?? error;
+  if (error instanceof Error && error.cause !== undefined) {
+    return findDatabaseMigrationError(error.cause);
+  }
+  return null;
 }

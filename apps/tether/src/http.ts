@@ -208,16 +208,15 @@ export interface AppServerOptions {
 /**
  * Effect service tag for the live HTTP/WebSocket app server.
  */
-export class AppServerService extends Context.Tag("tether/AppServer")<
-  AppServerService,
-  AppServer
->() {}
+export class AppServerService extends Context.Service<AppServerService, AppServer>()(
+  "tether/AppServer",
+) {}
 
 /**
  * Live HTTP/WebSocket app-server layer. It starts fanout, serving, and claim
  * sweeping when acquired and closes all app-server resources when interrupted.
  */
-export const AppServerLive = Layer.scoped(
+export const AppServerLive = Layer.effect(
   AppServerService,
   Effect.gen(function* () {
     const config = yield* ServerConfigService;
@@ -646,7 +645,7 @@ function handleHttp(
     request,
     response,
   ).pipe(
-    Effect.catchAll((error) =>
+    Effect.catch((error) =>
       Effect.sync(() =>
         handleHttpRouteError(response, error, {
           ...errorOptions,

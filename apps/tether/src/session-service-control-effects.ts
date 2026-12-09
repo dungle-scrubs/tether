@@ -287,7 +287,7 @@ export function createSessionControlEffects(
           runtimeKind: participantInput.runtimeKind,
           sessionId: participantInput.sessionId,
         }).pipe(
-          Effect.catchAll((error) =>
+          Effect.catch((error) =>
             releaseClaimedControlLease(input.stores, {
               controlChannel: "rest",
               controlEpoch: claim.lease.epoch,
@@ -343,7 +343,7 @@ export function createSessionControlEffects(
             registrationStatus: registration.registrationStatus,
             status: "ok" as const,
           })),
-          Effect.catchAll((error) =>
+          Effect.catch((error) =>
             releaseClaimedControlLease(input.stores, {
               controlChannel: "ws",
               controlEpoch: claim.lease.epoch,
@@ -422,7 +422,7 @@ function releaseClaimedControlLease(
     }),
   ).pipe(
     Effect.asVoid,
-    Effect.catchAll(() => Effect.void),
+    Effect.catch(() => Effect.void),
   );
 }
 
