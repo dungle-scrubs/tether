@@ -1505,7 +1505,9 @@ function sendWebSocketTaskClaimRefreshResult(
   command: string,
 ): void {
   if (result.status === "rejected") {
-    sendCommandError(socket, requestId, "Task claim is missing, expired, or terminal");
+    sendCommandError(socket, requestId, "Task claim is missing, expired, or terminal", {
+      reason: "task_claim_lost",
+    });
     return;
   }
   if (result.status === "denied") {

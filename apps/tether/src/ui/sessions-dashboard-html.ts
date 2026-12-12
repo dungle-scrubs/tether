@@ -218,13 +218,14 @@ export const sessionsDashboardHtml = `<!doctype html>
     </main>
 
     <script type="module">
-      const state = { sessions: [], selected: null, autoTimer: null };
+      const state = { sessions: [], selected: null, autoTimer: null, detailRequest: null };
+      const recentLimit = 60;
 
       const esc = (v) =>
         String(v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
-      async function getJson(path) {
-        const res = await fetch(path, { headers: { accept: "application/json" } });
+      async function getJson(path, signal) {
+        const res = await fetch(path, { headers: { accept: "application/json" }, signal });
         if (!res.ok) throw new Error(path + " -> " + res.status);
         return res.json();
       }
@@ -295,22 +296,47 @@ export const sessionsDashboardHtml = `<!doctype html>
         }
       }
 
+      /** Use the inventory as a starting hint. A byte limit can split even the last 60 rows. */
+      async function recentEvents(id, signal) {
+        const count = state.sessions.find((s) => s.sessionId === id)?.eventCount ?? 0;
+        const path = "/sessions/" + encodeURIComponent(id) + "/events?limit=" + recentLimit;
+        let after = Math.max(0, count - recentLimit);
+        let recent = [];
+        for (;;) {
+          const { events, pagination } = await getJson(path + "&after=" + after, signal);
+          signal.throwIfAborted();
+          recent = recent.concat(events).slice(-recentLimit);
+          if (!pagination.hasMore) return recent.reverse();
+          if (!(pagination.nextAfterSeq > after)) throw new Error("Event page did not advance");
+          after = pagination.nextAfterSeq;
+        }
+      }
+
       async function selectSession(id) {
+        state.detailRequest?.abort();
+        const request = new AbortController();
+        state.detailRequest = request;
+        const changed = state.selected !== id;
         state.selected = id;
         renderList();
         const detail = document.getElementById("detail");
-        detail.innerHTML = '<div class="loading">Loading ' + esc(id) + "…</div>";
+        if (changed) detail.innerHTML = '<div class="loading">Loading ' + esc(id) + "…</div>";
+        const path = "/sessions/" + encodeURIComponent(id) + "/debug/";
         try {
           const [summary, participants, tasks, events] = await Promise.all([
-            getJson("/sessions/" + encodeURIComponent(id) + "/debug/summary").then((r) => r.summary),
-            getJson("/sessions/" + encodeURIComponent(id) + "/debug/participants").then((r) => r.participants),
-            getJson("/sessions/" + encodeURIComponent(id) + "/debug/tasks").then((r) => r.tasks),
-            getJson("/sessions/" + encodeURIComponent(id) + "/events?limit=500").then((r) => r.events),
+            getJson(path + "summary", request.signal).then((r) => r.summary),
+            getJson(path + "participants", request.signal).then((r) => r.participants),
+            getJson(path + "tasks", request.signal).then((r) => r.tasks),
+            recentEvents(id, request.signal),
           ]);
-          if (state.selected !== id) return;
-          renderDetail(id, summary, participants ?? [], tasks ?? [], events ?? []);
+          if (request.signal.aborted) return;
+          renderDetail(id, summary, participants ?? [], tasks ?? [], events);
         } catch (e) {
+          if (request.signal.aborted) return;
+          request.abort();
           detail.innerHTML = '<div class="err">Failed to load session: ' + esc(e.message) + "</div>";
+        } finally {
+          if (state.detailRequest === request) state.detailRequest = null;
         }
       }
 
@@ -337,7 +363,7 @@ export const sessionsDashboardHtml = `<!doctype html>
         );
       }
 
-      function renderDetail(id, summary, participants, tasks, events) {
+      function renderDetail(id, summary, participants, tasks, recent) {
         const sess = state.sessions.find((s) => s.sessionId === id);
         const t = summary?.tasks ?? {};
         const p = summary?.participants ?? {};
@@ -357,7 +383,7 @@ export const sessionsDashboardHtml = `<!doctype html>
           stat("Completed", t.completed ?? 0) +
           stat("Failed", (t.failed ?? 0) + (t.cancelled ?? 0)) +
           stat("Leases", l.active ?? 0, "active") +
-          stat("Events", sess?.eventCount ?? events.length) +
+          stat("Events", sess?.eventCount ?? recent.length) +
           "</div>";
 
         const partRows = participants.length
@@ -394,7 +420,6 @@ export const sessionsDashboardHtml = `<!doctype html>
               .join("")
           : '<div class="muted">No tasks.</div>';
 
-        const recent = events.slice(-60).reverse();
         const eventRows = recent.length
           ? recent
               .map((ev) => {
@@ -418,7 +443,7 @@ export const sessionsDashboardHtml = `<!doctype html>
           head + stats +
           '<section class="block"><h2>Participants <span class="n">' + participants.length + "</span></h2>" + partRows + "</section>" +
           '<section class="block"><h2>Tasks <span class="n">' + tasks.length + "</span></h2>" + taskRows + "</section>" +
-          '<section class="block"><h2>Recent events <span class="n">' + recent.length + " of " + events.length + "</span></h2>" + eventRows + "</section>";
+          '<section class="block"><h2>Recent events <span class="n">' + recent.length + " of " + (sess?.eventCount ?? recent.length) + "</span></h2>" + eventRows + "</section>";
       }
 
       function setAuto(on) {
@@ -429,7 +454,7 @@ export const sessionsDashboardHtml = `<!doctype html>
         if (on) {
           state.autoTimer = setInterval(() => {
             loadSessions();
-            if (state.selected) selectSession(state.selected);
+            if (state.selected && !state.detailRequest) selectSession(state.selected);
           }, 5000);
         }
       }

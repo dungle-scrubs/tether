@@ -1618,28 +1618,26 @@ describe("ParticipantRuntimeClient.runTaskClaimFlow", () => {
     expect(runtime.actions).toEqual(["claim", "append", "refresh", "refresh", "refresh"]);
   });
 
-  it("aborts active work when the local claim lease deadline has passed", async () => {
+  it("declines an expired claim without starting progress, refresh or execution", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-06-05T00:00:05.000Z"));
     const runtime = createRuntimeClientFixture();
     const cancellation = createCancellationFixture();
     runtime.setClaimedTask({ ...baseTask, claimExpiresAt: "2026-06-05T00:00:04.000Z" });
-    runtime.setRefreshTaskClaim(async () => {
-      runtime.actions.push("refresh");
-      throw new Error("Refresh failed");
-    });
+    const executor = vi.fn(waitForAbortExecutor);
 
     const flow = runtime.client.runTaskClaimFlow({
       cancellation: cancellation.cancellation,
       claimRefreshMs: 10,
-      executor: waitForAbortExecutor,
+      executor,
       task: baseTask,
     });
     await vi.advanceTimersByTimeAsync(10);
     await flow;
 
     expect(cancellation.signal.aborted).toBe(true);
-    expect(runtime.actions).toEqual(["claim", "append", "refresh"]);
+    expect(executor).not.toHaveBeenCalled();
+    expect(runtime.actions).toEqual(["claim"]);
   });
 });
 

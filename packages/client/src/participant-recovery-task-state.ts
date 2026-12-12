@@ -99,6 +99,16 @@ export class RecoveryTaskState {
     this.slots.delete(taskId);
   }
 
+  /** Retains only the identity needed to reject a stale snapshot row. */
+  private touch(taskId: string, generation: number): void {
+    this.put(taskId, {
+      kind: "touched",
+      generation,
+      touchedGeneration: generation,
+      bytes: Buffer.byteLength(JSON.stringify(taskId)),
+    });
+  }
+
   /** Observes canonical lifecycle state while preserving running claim ownership. */
   observe(task: TaskRecord, generation: number, claimable: boolean, selected: boolean): void {
     const previous = this.slots.get(task.taskId);
@@ -115,12 +125,7 @@ export class RecoveryTaskState {
     } else if (selected && (claimable || previous?.kind === "queued")) {
       this.put(task.taskId, this.queued(task, generation, touchedGeneration));
     } else if (touchedGeneration !== null) {
-      this.put(task.taskId, {
-        kind: "touched",
-        generation,
-        touchedGeneration,
-        bytes: Buffer.byteLength(JSON.stringify(task.taskId)),
-      });
+      this.touch(task.taskId, touchedGeneration);
     } else {
       this.remove(task.taskId);
     }
@@ -131,10 +136,18 @@ export class RecoveryTaskState {
     this.snapshotGeneration = generation;
   }
 
-  /** Merges only rows not superseded by live state or a running claim. */
+  /** Merges selected rows without overwriting a concurrent lifecycle update. */
   seed(task: TaskRecord, generation: number): void {
     const previous = this.slots.get(task.taskId);
-    if (previous?.kind === "running" || previous?.touchedGeneration === generation) return;
+    if (previous?.touchedGeneration === generation) return;
+    if (previous?.kind === "running") {
+      // The cursor may already cover a release or expiry from the old connection.
+      // Reserve its retry behind the old executor, just as a live event would.
+      if (task.claimedBy === null && (task.releasedAt !== null || task.claimExpiredAt !== null)) {
+        this.observe(task, generation, true, true);
+      }
+      return;
+    }
     this.put(task.taskId, this.queued(task, generation, null));
   }
 
@@ -149,9 +162,9 @@ export class RecoveryTaskState {
   }
 
   /** Takes the oldest eligible queued task; its reservation remains charged while running. */
-  take(generation: number): TaskRecord | null {
+  take(generation: number, blocked: (taskId: string) => boolean): TaskRecord | null {
     for (const [taskId, slot] of this.slots) {
-      if (slot.kind !== "queued" || slot.generation !== generation) continue;
+      if (slot.kind !== "queued" || slot.generation !== generation || blocked(taskId)) continue;
       this.slots.set(taskId, { ...slot, kind: "running", activeBytes: slot.bytes, next: null });
       return slot.task;
     }
@@ -163,6 +176,7 @@ export class RecoveryTaskState {
     const slot = this.slots.get(taskId);
     if (slot?.kind !== "running") return;
     if (slot.next) this.put(taskId, { ...slot.next, touchedGeneration: slot.touchedGeneration });
+    else if (slot.touchedGeneration !== null) this.touch(taskId, slot.touchedGeneration);
     else this.remove(taskId);
   }
 

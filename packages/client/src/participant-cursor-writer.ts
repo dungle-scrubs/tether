@@ -67,8 +67,12 @@ export interface ParticipantCursorWriterDebugInfo {
 /** Result of one coalesced cursor flush cycle. */
 export type ParticipantCursorFlushOutcome =
   | { readonly seq: number; readonly status: "acknowledged" }
-  | { readonly status: "no-store" }
-  | { readonly error: Error; readonly pendingSeq: number; readonly status: "pending" };
+  | { readonly status: "no-store" | "expired" }
+  | {
+      readonly error: ParticipantRuntimeCursorPersistError;
+      readonly pendingSeq: number;
+      readonly status: "pending";
+    };
 
 type CursorWriteAttemptOutcome =
   | { readonly status: "acknowledged" }
@@ -78,11 +82,21 @@ type CursorWriteAttemptOutcome =
       readonly status: "failed";
     };
 
+/** Only a newer request can restart an exhausted budget. */
+function needsAnotherCycle(seq: number | null, outcome: ParticipantCursorFlushOutcome): boolean {
+  if (seq === null) return false;
+  if (outcome.status === "acknowledged") return seq > outcome.seq;
+  return outcome.status === "pending" && seq > outcome.error.targetSeq;
+}
+
 /** Serializes and coalesces cursor writes for one participant runtime. */
 export class ParticipantCursorWriter {
   private acknowledgedSeq: number;
   private cyclePromise: Promise<ParticipantCursorFlushOutcome> | null = null;
+  private requestedSeq: number | null = null;
   private failureCount = 0;
+  private expired = false;
+  private interruptWait: (() => void) | null = null;
   private inFlightSeq: number | null = null;
   private pendingSeq: number | null = null;
 
@@ -106,17 +120,35 @@ export class ParticipantCursorWriter {
       return Promise.resolve({ status: "no-store" });
     }
     if (this.cyclePromise) {
+      this.requestedSeq = this.pendingSeq;
       return this.cyclePromise;
     }
-    const cycle = this.runFlushCycle();
+    // Register before calling user code. Even a synchronous stop inside write()
+    // must see this cycle, and the first write still starts before flush returns.
+    let start!: (result: Promise<ParticipantCursorFlushOutcome>) => void;
+    const cycle = new Promise<ParticipantCursorFlushOutcome>((resolve) => {
+      start = resolve;
+    });
     this.cyclePromise = cycle;
-    const clearCycle = (): void => {
-      if (this.cyclePromise === cycle) {
-        this.cyclePromise = null;
-      }
-    };
-    void cycle.then(clearCycle, clearCycle);
+    start(this.drainRequests(this.options.store));
     return cycle;
+  }
+
+  /** Save the safe prefix even if a later handler consumes the shutdown deadline. */
+  async flushFinal(progressSettled: Promise<void>): Promise<ParticipantCursorFlushOutcome> {
+    // Shutdown takes over any queued request under its own final budget.
+    this.requestedSeq = null;
+    await this.cyclePromise;
+    const [outcome] = await Promise.all([this.flush(), progressSettled]);
+    // A handler can finish after the last attempt. Only new progress gets another cycle.
+    if (needsAnotherCycle(this.pendingSeq, outcome)) return this.flush();
+    return outcome;
+  }
+
+  /** Release our timers when shutdown expires. The store may still finish a write. */
+  expire(): void {
+    this.expired = true;
+    this.interruptWait?.();
   }
 
   /** Raises the pending cursor without ever regressing acknowledged state. */
@@ -127,29 +159,29 @@ export class ParticipantCursorWriter {
     this.pendingSeq = Math.max(this.pendingSeq ?? seq, seq);
   }
 
-  /** Drains every pending high-water mark through one store write at a time. */
-  private async runFlushCycle(): Promise<ParticipantCursorFlushOutcome> {
-    const store = this.options.store;
-    if (!store) {
-      return { status: "no-store" };
-    }
-    while (this.pendingSeq !== null && this.pendingSeq > this.acknowledgedSeq) {
-      let acknowledged = false;
-      for (let attempt = 1; attempt <= this.options.retryAttempts; attempt += 1) {
+  /** Consume coalesced progress and release ownership in the same turn as the last check. */
+  private async drainRequests(
+    store: ParticipantCursorWriterStore,
+  ): Promise<ParticipantCursorFlushOutcome> {
+    let attempt = 0;
+    try {
+      while (this.pendingSeq !== null) {
+        if (this.expired) return { status: "expired" };
         const targetSeq = this.pendingSeq;
+        this.requestedSeq = null;
         this.inFlightSeq = targetSeq;
         const outcome = await this.runWriteAttempt(store, targetSeq);
         this.inFlightSeq = null;
+        if (this.expired) return { status: "expired" };
         if (outcome.status === "acknowledged") {
           this.acknowledgedSeq = targetSeq;
-          acknowledged = true;
-          if (this.pendingSeq <= this.acknowledgedSeq) {
-            this.pendingSeq = null;
-          }
-          break;
+          if (this.pendingSeq === targetSeq) this.pendingSeq = null;
+          attempt = 0;
+          continue;
         }
         this.failureCount += 1;
-        if (attempt === this.options.retryAttempts) {
+        attempt += 1;
+        if (attempt >= this.options.retryAttempts) {
           const error = new ParticipantRuntimeCursorPersistError({
             attempts: attempt,
             ...(outcome.cause === undefined ? {} : { cause: outcome.cause }),
@@ -158,24 +190,36 @@ export class ParticipantCursorWriter {
             writeTimeoutMs: this.options.writeTimeoutMs,
           });
           this.options.onError(error);
-          return {
-            error,
-            pendingSeq: this.pendingSeq,
-            status: "pending",
-          };
+          // A flush requested during the last attempt must not be lost.
+          if (this.requestedSeq === null || this.requestedSeq <= targetSeq) {
+            return { error, pendingSeq: this.pendingSeq, status: "pending" };
+          }
+          attempt = 0;
+          continue;
         }
-        await waitForDelay(
+        await this.waitForDelay(
           Math.min(
             this.options.retryMaxDelayMs,
             this.options.retryBaseDelayMs * 2 ** (attempt - 1),
           ),
         );
       }
-      if (!acknowledged) {
-        break;
-      }
+      return { seq: this.acknowledgedSeq, status: "acknowledged" };
+    } finally {
+      this.cyclePromise = null;
     }
-    return { seq: this.acknowledgedSeq, status: "acknowledged" };
+  }
+
+  /** Retry backoff shares the shutdown deadline with the write itself. */
+  private async waitForDelay(delayMs: number): Promise<void> {
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, delayMs);
+      this.interruptWait = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+    this.interruptWait = null;
   }
 
   /** Applies one write deadline without letting a late result change writer acknowledgement. */
@@ -189,11 +233,10 @@ export class ParticipantCursorWriter {
     } catch (cause) {
       return { cause, reason: "write_failed", status: "failed" };
     }
-    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let timeoutHandle!: ReturnType<typeof setTimeout>;
     const timeout = new Promise<CursorWriteAttemptOutcome>((resolve) => {
-      timeoutHandle = setTimeout(() => {
-        resolve({ reason: "write_timeout", status: "failed" });
-      }, this.options.writeTimeoutMs);
+      this.interruptWait = () => resolve({ reason: "write_timeout", status: "failed" });
+      timeoutHandle = setTimeout(this.interruptWait, this.options.writeTimeoutMs);
     });
     const result = Promise.resolve(write).then<
       CursorWriteAttemptOutcome,
@@ -203,16 +246,8 @@ export class ParticipantCursorWriter {
       (cause: unknown) => ({ cause, reason: "write_failed", status: "failed" }),
     );
     const outcome = await Promise.race([result, timeout]);
-    if (timeoutHandle !== null) {
-      clearTimeout(timeoutHandle);
-    }
+    this.interruptWait = null;
+    clearTimeout(timeoutHandle);
     return outcome;
   }
-}
-
-/** Waits for one retry delay while retaining the process until durable settlement. */
-async function waitForDelay(delayMs: number): Promise<void> {
-  await new Promise<void>((resolve) => {
-    setTimeout(resolve, delayMs);
-  });
 }

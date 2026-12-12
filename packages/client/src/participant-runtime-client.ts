@@ -16,9 +16,9 @@ import {
 import { ParticipantCursorWriter } from "./participant-cursor-writer.js";
 import {
   isTransientRestReplayFailure,
+  type ParticipantOverflowDetails,
   ParticipantRestReplay,
   ParticipantRestReplayError,
-  type ParticipantOverflowDetails,
 } from "./participant-rest-replay.js";
 import { runParticipantTaskClaimFlow } from "./participant-task-claim-flow.js";
 import {
@@ -89,6 +89,15 @@ export class ParticipantRuntimeClientConfigurationError extends Error {
     super(message);
     this.name = "ParticipantRuntimeClientConfigurationError";
     this.field = field;
+  }
+}
+
+/** A worker could not send a command. A throwing adapter may already have written it. */
+export class ParticipantRuntimeCommandSendError extends Error {
+  /** Preserve the original cause without including it in default logs. */
+  constructor(context: CommandContext, cause: unknown) {
+    super(`Failed to send ${context.op} command`, { cause });
+    this.name = "ParticipantRuntimeCommandSendError";
   }
 }
 
@@ -264,7 +273,12 @@ export class ParticipantRuntimeShutdownError extends Error {
 }
 
 /** Awaited participant boundaries that make up graceful shutdown. */
-export type ParticipantRuntimeShutdownPhase = "cursor" | "delivery" | "socket";
+export type ParticipantRuntimeShutdownPhase =
+  | "cleanup"
+  | "cursor"
+  | "delivery"
+  | "executor"
+  | "socket";
 
 /** Machine-readable reasons that put participant delivery into Paused State. */
 export type ParticipantRuntimePausedReason =
@@ -303,7 +317,7 @@ export interface ParticipantTaskExecutorContext {
   readonly publishOutput: (output: string) => Promise<void>;
   /** Publishes an additional progress event for the active task. */
   readonly publishProgress: () => Promise<void>;
-  /** Cancellation signal aborted when Tether cancels the active task or its claim is lost. */
+  /** Aborted on cancellation, loss of claim, or high-level worker shutdown. */
   readonly signal: AbortSignal;
   /** Durable session that owns the task. */
   readonly sessionId: string;
@@ -417,7 +431,7 @@ export interface ParticipantRuntimeClientConfig {
   readonly serviceUrl: string;
   /** Session the participant runtime connects to. */
   readonly sessionId: string;
-  /** Overall deadline for delivery, socket, and cursor shutdown settlement. */
+  /** Shutdown deadline for delivery, socket and cursor, also used for high-level worker execution. */
   readonly shutdownTimeoutMs?: number;
   /** WebSocket implementation factory, injected by tests and non-Node hosts. */
   readonly webSocketFactory?: ParticipantRuntimeWebSocketFactory;
@@ -431,7 +445,7 @@ export interface ParticipantRuntimeTaskLoopOptions {
   readonly claimRefreshMs: number;
   /** Adapter-specific task executor. */
   readonly executor: ParticipantTaskExecutor;
-  /** Whether to process replayed claimable work once and exit. */
+  /** Whether to drain replayed and live tasks until idle, then exit. */
   readonly once: boolean;
   /** Optional post-replay barrier that must settle before buffered task dispatch. */
   readonly replayBarrier?: () => Promise<void>;
@@ -445,7 +459,8 @@ export type ParticipantRuntimeCleanup = () => void | Promise<void>;
 /** Optional lifecycle hooks for the high-level participant runtime runner. */
 export interface RunParticipantRuntimeHooks {
   /**
-   * Handles stream and reconnect errors. Omit to use structured stderr
+   * Handles stream and reconnect errors, plus terminal task command failures
+   * in continuous mode. Omit to use structured stderr
    * logging; pass null only when the embedding host installs an equivalent
    * visible error path.
    */
@@ -478,7 +493,7 @@ export interface RunParticipantRuntimeInput extends ParticipantRuntimeClientConf
   readonly executor: ParticipantTaskExecutor;
   /** Optional lifecycle and error hooks for adapters with replay-ready setup. */
   readonly hooks?: RunParticipantRuntimeHooks;
-  /** Whether to process replayed claimable work once and exit. */
+  /** Whether to drain replayed and live tasks until idle, then exit. */
   readonly once?: boolean;
   /** Optional adapter-specific selector; defaults to work kind and participant ownership checks. */
   readonly shouldClaimTask?: ParticipantTaskSelector;
@@ -530,68 +545,99 @@ export interface ParticipantRuntimeClientDebugInfo extends BoundaryDebugInfo {
   readonly socketReadyState: number;
 }
 
-/**
- * Runs a participant runtime using the reusable client boundary. Adapters call
- * this when they only need to provide identity, capabilities, task selection,
- * and execution policy.
- */
-export async function runParticipantRuntime(input: RunParticipantRuntimeInput): Promise<void> {
-  const client = await ParticipantRuntimeClient.create(input);
-  const unsubscribeError = installRunParticipantRuntimeErrorHandler(client, input);
-  const cleanups: ParticipantRuntimeCleanup[] = [];
-  let runError: unknown;
+/** Applies one overall deadline to graceful participant shutdown settlement. */
+async function withShutdownTimeout(
+  settlement: Promise<void>,
+  input: {
+    readonly pendingPhases: () => readonly ParticipantRuntimeShutdownPhase[];
+    readonly timeoutMs: number;
+  },
+): Promise<void> {
+  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timeoutHandle = setTimeout(() => {
+      reject(
+        new ParticipantRuntimeShutdownError({
+          pendingPhases: input.pendingPhases(),
+          reason: "timeout",
+          timeoutMs: input.timeoutMs,
+        }),
+      );
+    }, input.timeoutMs);
+  });
   try {
-    const clientReadyResult = await input.hooks?.onClientReady?.(client);
-    if (typeof clientReadyResult === "function") {
-      cleanups.push(clientReadyResult);
+    await Promise.race([settlement, timeout]);
+  } finally {
+    if (timeoutHandle !== null) {
+      clearTimeout(timeoutHandle);
     }
-    const claimableTasks = client.runClaimableTasks({
-      claimRefreshMs: input.claimRefreshMs,
-      executor: input.executor,
-      once: input.once ?? false,
-      replayBarrier: async () => {
-        const replayHookResult = await input.hooks?.onReplayComplete?.(client);
-        if (typeof replayHookResult === "function") {
-          cleanups.push(replayHookResult);
-        }
-      },
-      shouldClaimTask:
-        input.shouldClaimTask ??
-        ((task) => shouldClaimParticipantTask(task, input.workKinds, input.participantId)),
-    });
-    claimableTasks.catch(() => undefined);
-    await client.open();
-    await claimableTasks;
-  } catch (error) {
-    runError = error;
-  }
-  const shutdownErrors: unknown[] = [];
-  for (const cleanup of cleanups.reverse()) {
-    try {
-      await cleanup();
-    } catch (error) {
-      shutdownErrors.push(error);
-    }
-  }
-  try {
-    await client.closeAndWait();
-  } catch (error) {
-    shutdownErrors.push(error);
-  }
-  unsubscribeError();
-  if (runError !== undefined) {
-    if (shutdownErrors.length > 0) {
-      throw new AggregateError([runError, ...shutdownErrors], "Participant runtime failed");
-    }
-    throw runError;
-  }
-  if (shutdownErrors.length === 1) {
-    throw shutdownErrors[0];
-  }
-  if (shutdownErrors.length > 1) {
-    throw new AggregateError(shutdownErrors, "Participant runtime shutdown failed");
   }
 }
+
+/** Owns high-level worker flow cancellation and settlement across connections. */
+class WorkerLifetime {
+  /** Active claim work indexed by its task-specific cancellation callback. */
+  private readonly flows = new Map<() => void, Promise<void>>();
+  /** Releases a pending loop when shutdown interrupts active work. */
+  private resolveStop: (error?: Error) => void = () => {};
+  /** Distinguishes a requested stop from a terminal stream failure. */
+  readonly interrupted = new Promise<Error | undefined>((resolve) => {
+    this.resolveStop = resolve;
+  });
+  /** No further claims may enter once shutdown begins. */
+  private stopped = false;
+
+  /** One-shot workers cannot assume an interrupted command was applied. */
+  constructor(readonly once: boolean) {}
+
+  /** Register before invoking adapter code, including synchronous stop from an executor. */
+  async run(abort: () => void, start: () => Promise<void>): Promise<void> {
+    if (this.stopped) return;
+    const work = Promise.resolve().then(() => {
+      if (!this.stopped) return start();
+    });
+    this.flows.set(abort, work);
+    try {
+      await work;
+    } finally {
+      this.flows.delete(abort);
+    }
+  }
+
+  /** Interrupt even a one-shot WebSocket loop already waiting on its own pending work. */
+  stop(error?: Error): void {
+    if (this.stopped) return;
+    this.stopped = true;
+    if (!this.flows.size) return;
+    this.resolveStop(error);
+    for (const abort of this.flows.keys()) abort();
+  }
+
+  /** Start the transport deadline alongside executor settlement when work is interrupted. */
+  get hasWork(): boolean {
+    return this.flows.size > 0;
+  }
+
+  /** All active jobs share one deadline, regardless of how many ignore cancellation. */
+  async settle(timeoutMs: number): Promise<void> {
+    this.stop();
+    if (!this.flows.size) return;
+    await withShutdownTimeout(
+      Promise.allSettled(this.flows.values()).then(() => undefined),
+      {
+        pendingPhases: () => ["executor"],
+        timeoutMs,
+      },
+    );
+  }
+}
+
+/** Private connection between the high-level runner and its own transport. */
+const workerScope = Symbol("workerScope");
+type RuntimeConfig = ParticipantRuntimeClientConfig & {
+  /** Present only for a client constructed by runParticipantRuntime. */
+  readonly [workerScope]?: WorkerLifetime;
+};
 
 /**
  * Checks whether a task is claimable by a participant with a work-kind allow
@@ -609,40 +655,6 @@ export function shouldClaimParticipantTask(
     return false;
   }
   return task.claimedBy === null || task.claimedBy === participantId;
-}
-
-/** Installs default or caller-supplied error handling for the high-level runner. */
-function installRunParticipantRuntimeErrorHandler(
-  client: ParticipantRuntimeClient,
-  input: RunParticipantRuntimeInput,
-): () => void {
-  if (input.hooks?.onError === null) {
-    return () => undefined;
-  }
-  const handler =
-    input.hooks?.onError ?? ((error) => writeDefaultRuntimeError(error, client, input));
-  return client.onError(handler);
-}
-
-/** Writes one structured participant runtime error payload to stderr. */
-function writeDefaultRuntimeError(
-  error: Error,
-  client: ParticipantRuntimeClient,
-  input: RunParticipantRuntimeInput,
-): void {
-  const debug = client.debugInfo();
-  process.stderr.write(
-    `${JSON.stringify({
-      errorMessage: error.message,
-      errorName: error.name,
-      instanceId: input.instanceId,
-      participantId: input.participantId,
-      reconnectFailureCount: debug.reconnectFailureCount,
-      runtimeKind: input.runtimeKind,
-      sessionId: input.sessionId,
-      type: "participant_runtime.error",
-    })}\n`,
-  );
 }
 
 /** Converts consecutive failures to the first zero-based retry index they carry. */
@@ -673,6 +685,10 @@ export class ParticipantRuntimeClient {
   private transportHasSocket = false;
   private connectionGeneration = 0;
   private delivery: SerialEventDelivery<SessionEvent>;
+  /** Serial delivery permits one live handler deadline across all socket generations. */
+  private handlerTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Later handlers in an active snapshot must not keep a stopped host alive either. */
+  private shutdownSettled = false;
   private deliveryFailureCount = 0;
   private deliveryRecoveryAttempts = 0;
   private deliveryRecoverySeq: number | null = null;
@@ -718,13 +734,16 @@ export class ParticipantRuntimeClient {
   private socket: WebSocket | null = null;
   private stopped = false;
   private shutdownPromise: Promise<void> | null = null;
+  /** Active only for a high-level worker, independent of socket replacements. */
+  private readonly worker: WorkerLifetime | undefined;
   private readonly shutdownTimeoutMs: number;
   private readonly webSocketFactory: ParticipantRuntimeWebSocketFactory;
 
   /**
    * Attaches protocol message handling to an already-created WebSocket.
    */
-  private constructor(private readonly config: ParticipantRuntimeClientConfig) {
+  private constructor(private readonly config: RuntimeConfig) {
+    this.worker = config[workerScope];
     if (
       config.replayMode !== undefined &&
       config.replayMode !== "websocket" &&
@@ -885,15 +904,20 @@ export class ParticipantRuntimeClient {
    * Requests a graceful WebSocket close.
    */
   close(): void {
+    this.stopTransport();
+    if (!this.shutdownPromise) this.persistCursor();
+  }
+
+  /** Stop admission and cancel scheduled persistence before the caller chooses a flush. */
+  private stopTransport(): void {
     this.stopped = true;
-    if (this.restReplay) {
-      this.restReplay.abort();
-      this.settleReplayCompleteError(
-        new Error("Participant runtime stopped before replay completed"),
-      );
-    }
+    this.worker?.stop();
+    this.restReplay?.abort();
+    this.settleReplayCompleteError(
+      new Error("Participant runtime stopped before replay completed"),
+    );
     this.delivery.stop();
-    this.persistCursor();
+    this.clearCursorTimer();
     if (this.socket) {
       this.socket.close();
     } else if (!this.transportHasSocket) {
@@ -909,19 +933,23 @@ export class ParticipantRuntimeClient {
     if (this.shutdownPromise) {
       return this.shutdownPromise;
     }
-    const pendingPhases = new Set<ParticipantRuntimeShutdownPhase>([
-      "cursor",
-      "delivery",
-      "socket",
-    ]);
+    const pendingPhases = new Set<ParticipantRuntimeShutdownPhase>(["delivery", "socket"]);
     const delivery = this.delivery;
-    this.close();
+    // Publish the shared result before a synchronous close listener can reenter.
     const settlement = this.settleGracefulShutdown(delivery, pendingPhases);
     const shutdown = withShutdownTimeout(settlement, {
-      pendingPhases,
+      pendingPhases: () =>
+        this.cursorWriter.debugInfo().pendingSeq === null
+          ? [...pendingPhases]
+          : ["cursor", ...pendingPhases],
       timeoutMs: this.shutdownTimeoutMs,
+    }).finally(() => {
+      this.cursorWriter.expire();
+      this.shutdownSettled = true;
+      this.handlerTimer?.unref?.();
     });
     this.shutdownPromise = shutdown;
+    this.stopTransport();
     return shutdown;
   }
 
@@ -1077,9 +1105,10 @@ export class ParticipantRuntimeClient {
 
   /**
    * Processes claimable tasks from replay and live events until either the
-   * one-shot replay work completes or the socket closes.
+   * one-shot worker reaches idle or the client stops.
    */
   async runClaimableTasks(options: ParticipantRuntimeTaskLoopOptions): Promise<void> {
+    const worker = this.worker;
     const restRecovery = Boolean(this.restReplay);
     if (restRecovery) this.restTaskRecoveryUsers += 1;
     try {
@@ -1090,6 +1119,8 @@ export class ParticipantRuntimeClient {
             connectionGeneration: () => this.connectionGeneration,
             isPaused: () => this.pausedReason !== null,
             isStopped: () => this.stopped,
+            isTransportClosed: () =>
+              this.transportHasSocket && this.socket?.readyState !== WebSocket.OPEN,
             ...(this.restReplay
               ? {
                   taskRecovery: {
@@ -1105,7 +1136,10 @@ export class ParticipantRuntimeClient {
               : {}),
             onEvent: (handler) => this.onEvent(handler),
             reconnectAfterClose: () => this.requestReconnect(),
-            runTaskClaimFlow: (input) => this.runTaskClaimFlow(input),
+            runTaskClaimFlow: (input) =>
+              worker
+                ? worker.run(input.cancellation.abortActive, () => this.runTaskClaimFlow(input))
+                : this.runTaskClaimFlow(input),
             waitForClose: () => this.waitForClose(),
             waitForReplayComplete: () => this.waitForReplayComplete(),
           },
@@ -1127,6 +1161,7 @@ export class ParticipantRuntimeClient {
     readonly executor: ParticipantTaskExecutor;
     readonly task: TaskRecord;
   }): Promise<void> {
+    const worker = this.worker;
     await this.observability.traceBoundary(
       "runTaskClaimFlow",
       {
@@ -1142,6 +1177,16 @@ export class ParticipantRuntimeClient {
               ? {}
               : { controlEpoch: this.currentControlEpoch }),
             instanceId: this.config.instanceId,
+            ...(worker && {
+              onCommandFailure: (error: Error) => {
+                if (worker.once) worker.stop(error);
+                else this.emitError(error);
+              },
+            }),
+            onLeaseExpired: () => {
+              if (this.worker?.once)
+                this.worker.stop(new Error("Task lease expired during one-shot processing"));
+            },
             lastObservedSeq: this.lastHandledSeq,
             participantId: this.config.participantId,
             recentEvents: this.recentEvents,
@@ -1204,6 +1249,15 @@ export class ParticipantRuntimeClient {
     return prepared;
   }
 
+  /** Retire a one-shot worker before an interrupted claim can settle or trigger recovery. */
+  private interruptOneShot(cause: Error): void {
+    if (!this.worker?.once || !this.worker.hasWork || this.stopped) return;
+    this.stopped = true;
+    this.delivery.stop();
+    this.worker.stop(new Error("Connection lost during one-shot task processing", { cause }));
+    this.rejectPendingCommandsAsUnknown(cause);
+  }
+
   /** Attaches one prepared generation to a newly constructed WebSocket. */
   private async attachPreparedTransport(prepared: PreparedParticipantTransport): Promise<void> {
     const { afterSeq, generation } = prepared;
@@ -1218,10 +1272,12 @@ export class ParticipantRuntimeClient {
     socket.once("close", () => {
       if (this.connectionGeneration === generation && this.socket === socket) {
         this.socket = null;
+        const closed = new Error("WebSocket closed");
+        this.interruptOneShot(closed);
         this.restReplay?.abort();
         if (this.restReplay) this.delivery.stop();
         this.settleReplayCompleteError(new Error("WebSocket closed before replay completed"));
-        this.rejectPendingCommands(new Error("WebSocket closed"));
+        this.rejectPendingCommands(closed);
         for (const handler of this.closeHandlers) {
           handler();
         }
@@ -1229,7 +1285,8 @@ export class ParticipantRuntimeClient {
       prepared.resolveClose();
     });
     socket.on("error", (error) => {
-      if (this.connectionGeneration === generation) {
+      if (this.connectionGeneration === generation && this.socket === socket) {
+        this.interruptOneShot(error);
         this.restReplay?.abort();
         this.settleReplayCompleteError(error);
         this.rejectPendingCommands(error);
@@ -1237,10 +1294,16 @@ export class ParticipantRuntimeClient {
       }
     });
     socket.on("message", (data) => {
-      this.handleMessage(data, generation);
+      if (this.socket === socket) this.handleMessage(data, generation);
     });
     await new Promise<void>((resolve, reject) => {
-      socket.once("open", resolve);
+      /** A transport can close during the handshake without emitting an error. */
+      const closed = () => reject(new Error("WebSocket closed before opening"));
+      socket.once("close", closed);
+      socket.once("open", () => {
+        socket.off("close", closed);
+        resolve();
+      });
       socket.once("error", reject);
     });
   }
@@ -1346,10 +1409,17 @@ export class ParticipantRuntimeClient {
     ) {
       return;
     }
+    const frame = String(data);
     let parsed: unknown;
     try {
-      const frameByteLength = Buffer.byteLength(String(data));
-      parsed = JSON.parse(String(data)) as unknown;
+      parsed = JSON.parse(frame) as unknown;
+    } catch (error) {
+      if (this.restReplay) this.failRestReplay(error, generation, this.restReplay);
+      else this.delivery.rejectInvalidEnvelope();
+      return;
+    }
+    try {
+      const frameByteLength = Buffer.byteLength(frame);
       const classified = classifyWebSocketServerEnvelope(parsed);
       if (classified.kind === "unknown-op") {
         // Forward compatibility: a newer server operation carries no event
@@ -1389,6 +1459,23 @@ export class ParticipantRuntimeClient {
         if (envelope.requestId) {
           const pending = this.settlePendingCommand(envelope.requestId);
           if (!pending) {
+            return;
+          }
+          // Older gateways reported lost ownership only through this exact refresh message.
+          // A supplied reason takes precedence, even when the text matches.
+          if (
+            this.worker &&
+            pending.op === webSocketOperation.taskRefresh &&
+            (envelope.reason === "task_claim_lost" ||
+              (envelope.reason === undefined &&
+                envelope.error === "Task claim is missing, expired, or terminal"))
+          ) {
+            pending.resolve({
+              command: pending.op,
+              op: webSocketOperation.commandResult,
+              requestId: envelope.requestId,
+              task: null,
+            });
             return;
           }
           const taskId = readStringField(envelope, "taskId") ?? pending.taskId;
@@ -1497,14 +1584,30 @@ export class ParticipantRuntimeClient {
   private createDelivery(
     afterSeq: number,
     generation: number = this.connectionGeneration,
+    previous?: SerialEventDelivery<SessionEvent>,
   ): SerialEventDelivery<SessionEvent> {
-    return new SerialEventDelivery<SessionEvent>({
-      handlerTimeoutMs: this.handlerTimeoutMs,
-      initialSeq: afterSeq,
-      maxQueueBytes: this.maxDeliveryQueueBytes,
-      maxQueueSize: this.maxDeliveryQueueSize,
-      onOutcome: (outcome) => this.handleDeliveryOutcome(outcome, generation),
-    });
+    return new SerialEventDelivery<SessionEvent>(
+      {
+        clock: {
+          setTimeout: (callback, delayMs) => {
+            const timer = setTimeout(callback, delayMs);
+            if (this.shutdownSettled) timer.unref?.();
+            this.handlerTimer = timer;
+            return timer;
+          },
+          clearTimeout: (handle) => {
+            if (this.handlerTimer === handle) this.handlerTimer = undefined;
+            clearTimeout(handle as ReturnType<typeof setTimeout>);
+          },
+        },
+        handlerTimeoutMs: this.handlerTimeoutMs,
+        initialSeq: afterSeq,
+        maxQueueBytes: this.maxDeliveryQueueBytes,
+        maxQueueSize: this.maxDeliveryQueueSize,
+        onOutcome: (outcome) => this.handleDeliveryOutcome(outcome, generation),
+      },
+      previous,
+    );
   }
 
   /** Replaces connection-local delivery while preserving public subscriptions. */
@@ -1513,7 +1616,7 @@ export class ParticipantRuntimeClient {
       unsubscribe();
     }
     this.deliveryUnsubscribers.clear();
-    this.delivery = this.createDelivery(afterSeq, generation);
+    this.delivery = this.createDelivery(afterSeq, generation, this.delivery);
     for (const handler of this.eventHandlers) {
       this.deliveryUnsubscribers.set(handler, this.delivery.onEvent(handler));
     }
@@ -1666,6 +1769,7 @@ export class ParticipantRuntimeClient {
 
   /** Tears down one failed generation, including reads, queued delivery and command outcomes. */
   private endGeneration(error: Error): Promise<void> {
+    this.interruptOneShot(error);
     const replay = this.restReplay;
     replay?.abort();
     this.delivery.stop();
@@ -1708,12 +1812,19 @@ export class ParticipantRuntimeClient {
     }
     this.pausedReason = reason;
     this.restReplay?.abort();
-    if (this.restReplay) this.delivery.stop();
+    // Local queue failures already halt delivery and retain the backlog for diagnostics.
+    if (
+      this.restReplay ||
+      reason === "replay_window_exceeded" ||
+      reason === "replay_gap_unrepaired"
+    )
+      this.delivery?.stop();
     const error = new ParticipantRuntimeTerminalStreamError({
       ...(cause === undefined ? {} : { cause }),
       reason,
       safeDetails,
     });
+    this.worker?.stop(error);
     this.emitError(error);
     this.observability.debug("recoverDelivery", "participant_event_delivery.paused", {
       generation,
@@ -1818,7 +1929,7 @@ export class ParticipantRuntimeClient {
     this.lastHandledSeq = event.seq;
     this.rememberEvent(event);
     this.cursorWriter.update(event.seq);
-    this.scheduleCursorPersist();
+    if (!this.shutdownPromise) this.scheduleCursorPersist();
   }
 
   /**
@@ -1845,6 +1956,14 @@ export class ParticipantRuntimeClient {
     }
   }
 
+  /** A pending timer must not start a competing flush during shutdown. */
+  private clearCursorTimer(): void {
+    if (this.cursorPersistTimer !== null) {
+      clearTimeout(this.cursorPersistTimer);
+      this.cursorPersistTimer = null;
+    }
+  }
+
   /**
    * Writes the highest handled event sequence to the durable cursor store,
    * skipping when it has not advanced past the last persisted value. Only
@@ -1852,10 +1971,7 @@ export class ParticipantRuntimeClient {
    * events the runtime has actually processed.
    */
   private persistCursor(): void {
-    if (this.cursorPersistTimer !== null) {
-      clearTimeout(this.cursorPersistTimer);
-      this.cursorPersistTimer = null;
-    }
+    this.clearCursorTimer();
     this.eventsSinceCursorPersist = 0;
     this.cursorWriter.update(this.lastHandledSeq);
     void this.cursorWriter.flush();
@@ -1897,18 +2013,20 @@ export class ParticipantRuntimeClient {
     delivery: SerialEventDelivery<SessionEvent>,
     pendingPhases: Set<ParticipantRuntimeShutdownPhase>,
   ): Promise<void> {
-    await delivery.waitForSettlement();
-    pendingPhases.delete("delivery");
-    this.cursorWriter.update(this.lastHandledSeq);
-    const cursorOutcome = await this.cursorWriter.flush();
-    if (cursorOutcome.status !== "pending") {
-      pendingPhases.delete("cursor");
-    }
-    await this.closePromise;
-    pendingPhases.delete("socket");
-    if (pendingPhases.size > 0) {
+    // Reserve the final write cycle now, but observe delivery after stopTransport
+    // has discarded queued frames and transferred any retired handler waiters.
+    const delivered = Promise.resolve()
+      .then(() => delivery.waitForSettlement())
+      .then(() => {
+        pendingPhases.delete("delivery");
+      });
+    const closed = this.closePromise.then(() => {
+      pendingPhases.delete("socket");
+    });
+    const [cursorOutcome] = await Promise.all([this.cursorWriter.flushFinal(delivered), closed]);
+    if (cursorOutcome.status === "pending") {
       throw new ParticipantRuntimeShutdownError({
-        pendingPhases: [...pendingPhases],
+        pendingPhases: ["cursor"],
         reason: "incomplete",
         timeoutMs: this.shutdownTimeoutMs,
       });
@@ -2001,7 +2119,12 @@ export class ParticipantRuntimeClient {
         this.requireOpenSocket().send(JSON.stringify(command));
       } catch (error) {
         this.settlePendingCommand(requestId);
-        resume(Effect.fail(error instanceof Error ? error : new Error("Command send failed")));
+        const failure = this.worker
+          ? new ParticipantRuntimeCommandSendError(commandContext, error)
+          : error instanceof Error
+            ? error
+            : new Error("Command send failed");
+        resume(Effect.fail(failure));
       }
       return Effect.sync(() => {
         this.settlePendingCommand(requestId);
@@ -2039,35 +2162,6 @@ export function buildParticipantRuntimeStreamUrl(config: ParticipantRuntimeClien
     url.searchParams.set("access_token", authToken);
   }
   return url.toString();
-}
-
-/** Applies one overall deadline to graceful participant shutdown settlement. */
-async function withShutdownTimeout(
-  settlement: Promise<void>,
-  input: {
-    readonly pendingPhases: ReadonlySet<ParticipantRuntimeShutdownPhase>;
-    readonly timeoutMs: number;
-  },
-): Promise<void> {
-  let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    timeoutHandle = setTimeout(() => {
-      reject(
-        new ParticipantRuntimeShutdownError({
-          pendingPhases: [...input.pendingPhases],
-          reason: "timeout",
-          timeoutMs: input.timeoutMs,
-        }),
-      );
-    }, input.timeoutMs);
-  });
-  try {
-    await Promise.race([settlement, timeout]);
-  } finally {
-    if (timeoutHandle !== null) {
-      clearTimeout(timeoutHandle);
-    }
-  }
 }
 
 /**
@@ -2122,4 +2216,142 @@ function readCommandContext(command: WebSocketCommandMessage, requestId: string)
 function readStringField(record: Record<string, unknown>, field: string): string | undefined {
   const value = record[field];
   return typeof value === "string" ? value : undefined;
+}
+
+/** Writes one structured participant runtime error payload to stderr. */
+function writeDefaultRuntimeError(
+  error: Error,
+  client: ParticipantRuntimeClient,
+  input: RunParticipantRuntimeInput,
+): void {
+  const debug = client.debugInfo();
+  process.stderr.write(
+    `${JSON.stringify({
+      errorMessage:
+        error instanceof ParticipantRuntimeCommandError ? "Task command refused" : error.message,
+      errorName: error.name,
+      instanceId: input.instanceId,
+      participantId: input.participantId,
+      reconnectFailureCount: debug.reconnectFailureCount,
+      runtimeKind: input.runtimeKind,
+      sessionId: input.sessionId,
+      type: "participant_runtime.error",
+    })}\n`,
+  );
+}
+
+/**
+ * Runs a participant runtime using the reusable client boundary. Adapters call
+ * this when they only need to provide identity, capabilities, task selection,
+ * and execution policy.
+ */
+export async function runParticipantRuntime(input: RunParticipantRuntimeInput): Promise<void> {
+  const worker = new WorkerLifetime(input.once ?? false);
+  const config: RuntimeConfig = { ...input, [workerScope]: worker };
+  const client = await ParticipantRuntimeClient.create(config);
+  const reportError =
+    input.hooks?.onError === null
+      ? null
+      : (input.hooks?.onError ??
+        ((error: Error) => writeDefaultRuntimeError(error, client, input)));
+  const unsubscribeError = reportError ? client.onError(reportError) : undefined;
+  /** A late callback cannot reject the original run or interrupt remaining cleanups. */
+  const reportLateCleanup = (error: unknown): void => {
+    try {
+      reportError?.(
+        error instanceof Error ? error : new Error("Late cleanup failed", { cause: error }),
+      );
+    } catch {
+      // A failing reporter must not strand the rest of the cleanup stack.
+    }
+  };
+  let disposing = false;
+  const cleanups: ParticipantRuntimeCleanup[] = [];
+  let runError: unknown;
+  try {
+    const clientReadyResult = await input.hooks?.onClientReady?.(client);
+    if (typeof clientReadyResult === "function") {
+      cleanups.push(clientReadyResult);
+    }
+    const claimableTasks = client.runClaimableTasks({
+      claimRefreshMs: input.claimRefreshMs,
+      executor: input.executor,
+      once: input.once ?? false,
+      replayBarrier: async () => {
+        const replayHookResult = await input.hooks?.onReplayComplete?.(client);
+        if (typeof replayHookResult !== "function") return;
+        if (!disposing) {
+          cleanups.push(replayHookResult);
+          return;
+        }
+        // A retired connection's hook can finish after the cleanup stack has drained.
+        try {
+          await replayHookResult();
+        } catch (error) {
+          reportLateCleanup(error);
+        }
+      },
+      shouldClaimTask:
+        input.shouldClaimTask ??
+        ((task) => shouldClaimParticipantTask(task, input.workKinds, input.participantId)),
+    });
+    claimableTasks.catch(() => undefined);
+    await client.open();
+    const interruption = await Promise.race([claimableTasks, worker.interrupted]);
+    if (interruption) throw interruption;
+  } catch (error) {
+    runError = error;
+  }
+  const shutdownErrors: unknown[] = [];
+  const closing = worker.hasWork
+    ? client.closeAndWait().catch((error: unknown) => {
+        shutdownErrors.push(error);
+      })
+    : undefined;
+  const timeoutMs = input.shutdownTimeoutMs ?? defaultParticipantShutdownTimeoutMs;
+  let detached = false;
+  /** Keep unwinding in order if the caller's deadline expires inside a cleanup. */
+  const dispose = async (): Promise<void> => {
+    try {
+      await worker.settle(timeoutMs);
+    } catch (error) {
+      shutdownErrors.push(error);
+    }
+    disposing = true;
+    for (const cleanup of cleanups.reverse()) {
+      try {
+        await cleanup();
+      } catch (error) {
+        if (detached) reportLateCleanup(error);
+        else shutdownErrors.push(error);
+      }
+    }
+  };
+  try {
+    // Start both deadlines together. The executor timeout fires first and releases cleanup.
+    if (closing)
+      await withShutdownTimeout(dispose(), { pendingPhases: () => ["cleanup"], timeoutMs });
+    else await dispose();
+  } catch (error) {
+    detached = true;
+    shutdownErrors.push(error);
+  }
+  try {
+    await (closing ?? client.closeAndWait());
+  } catch (error) {
+    shutdownErrors.push(error);
+  }
+  unsubscribeError?.();
+  if (runError !== undefined) {
+    if (shutdownErrors.length > 0) {
+      throw new AggregateError([runError, ...shutdownErrors], "Participant runtime failed");
+    }
+    throw runError;
+  }
+  if (shutdownErrors.length === 1) {
+    throw shutdownErrors[0];
+  }
+  if (shutdownErrors.length > 1) {
+    throw new AggregateError(shutdownErrors, "Participant runtime shutdown failed");
+  }
 }

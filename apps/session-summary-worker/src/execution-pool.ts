@@ -99,13 +99,13 @@ export class BoundedExecutionPool {
       this.#cancelled += 1;
       throw abortException();
     }
-    if (this.#active < this.#concurrency) {
-      return this.#runActive(action);
-    }
     this.#reclaimElapsedReservations();
     if (this.#committed() >= this.#concurrency + this.#queueSize) {
       this.#rejected += 1;
       throw new ExecutionPoolFullError();
+    }
+    if (this.#active < this.#concurrency) {
+      return this.#runActive(action);
     }
     return this.#enqueue(action, signal);
   }
@@ -113,9 +113,9 @@ export class BoundedExecutionPool {
   /**
    * Runs one execution admitted earlier through {@link tryReserve}.
    *
-   * The reservation is consumed here and admission is never re-judged:
-   * rejecting a reserved execution after its task claim was won would fail the
-   * task terminally on purely local backpressure.
+   * Consuming a live reservation frees its slot for run() in the same turn.
+   * If a slow claim outlived its reservation and another job took the slot,
+   * the retryable pool error makes the shared client release the claim.
    */
   async runReserved<TResult>(
     key: string,
@@ -123,14 +123,7 @@ export class BoundedExecutionPool {
     signal: AbortSignal,
   ): Promise<TResult> {
     this.#reservations.delete(key);
-    if (signal.aborted) {
-      this.#cancelled += 1;
-      throw abortException();
-    }
-    if (this.#active < this.#concurrency) {
-      return this.#runActive(action);
-    }
-    return this.#enqueue(action, signal);
+    return this.run(action, signal);
   }
 
   /** Returns a bounded content-free state snapshot. */

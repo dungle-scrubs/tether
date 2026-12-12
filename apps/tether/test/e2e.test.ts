@@ -12052,6 +12052,47 @@ e2e("tether e2e", () => {
     }
   });
 
+  it("identifies lost ownership in a correlated WebSocket refresh reply", async () => {
+    const session = await createSession();
+    const task = await request<TaskResponse>(`/sessions/${session.sessionId}/tasks`, {
+      body: { kind: "text", objective: "Refresh a claim that is no longer held" },
+      method: "POST",
+    });
+    const socket = new WebSocket(
+      authenticatedWebSocketUrl(
+        `${baseUrl.replace("http:", "ws:")}/sessions/${session.sessionId}/stream?after=0&participantId=part_refresh_loss&instanceId=inst_refresh_loss&runtimeKind=codex`,
+      ),
+    );
+    const messages: unknown[] = [];
+    socket.on("message", (data) => {
+      messages.push(JSON.parse(String(data)) as unknown);
+    });
+    try {
+      await waitForSocketOpen(socket);
+      await waitFor(() => messages.some(isReplayCompleteEnvelope));
+      const requestId = `req_refresh_loss_${randomUUID()}`;
+      socket.send(
+        JSON.stringify({
+          claimId: "claim_no_longer_held",
+          op: webSocketOperation.taskRefresh,
+          requestId,
+          taskId: task.task.taskId,
+        }),
+      );
+      await waitFor(() =>
+        messages.some((message) => isErrorEnvelope(message) && message.requestId === requestId),
+      );
+      expect(messages).toContainEqual(
+        expect.objectContaining({ op: "error", reason: "task_claim_lost", requestId }),
+      );
+    } finally {
+      if (socket.readyState !== WebSocket.CLOSED) {
+        socket.close();
+        await waitForSocketClose(socket);
+      }
+    }
+  });
+
   /**
    * Creates a session through the public HTTP API for e2e setup.
    */

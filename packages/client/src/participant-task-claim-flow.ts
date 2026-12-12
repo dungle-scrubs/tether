@@ -3,6 +3,8 @@ import { sleepUnrefEffect } from "./effect-timing.js";
 import type { TaskCancellationContext } from "./participant-claimable-task-runner.js";
 import {
   ParticipantRuntimeCommandError,
+  ParticipantRuntimeCommandSendError,
+  ParticipantRuntimeCommandTimeoutError,
   type ParticipantTaskExecutor,
   type ParticipantTaskExecutorContext,
 } from "./participant-runtime-client.js";
@@ -75,6 +77,10 @@ export class ParticipantTaskClaimRejectedError extends Error {
 
 /** Runtime identity and event context for one task claim flow. */
 export interface ParticipantTaskClaimFlowContext {
+  /** Reports a terminal command failure to the high-level worker. */
+  readonly onCommandFailure?: (error: Error) => void;
+  /** Notifies a one-shot worker when its last confirmed lease runs out. */
+  readonly onLeaseExpired?: () => void;
   /** Control epoch acquired for this participant WebSocket connection. */
   readonly controlEpoch?: number;
   /** Concrete runtime process id that owns the task claim. */
@@ -141,6 +147,76 @@ function isValidClaimDeadline(value: string | null): value is string {
   return value !== null && rfc3339WithOffsetPattern.test(value) && !Number.isNaN(Date.parse(value));
 }
 
+/** A stalled request cannot extend a lease. Only a timely reply can move the deadline. */
+class TaskClaimLease {
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private deadline: number | undefined;
+  private ended = false;
+
+  /** Bind this lease to a single execution and its worker. */
+  constructor(
+    private readonly cancellation: TaskCancellationContext,
+    private readonly context: ParticipantTaskClaimFlowContext,
+  ) {}
+
+  /** Notify the worker before an abort listener can request a normal stop. */
+  private interrupt(notify: () => void): void {
+    this.close();
+    try {
+      notify();
+    } finally {
+      if (!this.cancellation.signal.aborted) this.cancellation.abortActive();
+    }
+  }
+
+  /** Check the clock at each write as a busy event loop can delay timers. */
+  stopped(): boolean {
+    if (this.ended || this.cancellation.signal.aborted || this.cancellation.isCancelled())
+      return true;
+    if (this.deadline === undefined || Date.now() < this.deadline) return false;
+    this.interrupt(() => this.context.onLeaseExpired?.());
+    return true;
+  }
+
+  /** Retire this flow before a rejected publish can become an executor failure. */
+  commandFailed(error: unknown): boolean {
+    if (
+      !this.context.onCommandFailure ||
+      !(
+        error instanceof ParticipantRuntimeCommandError ||
+        error instanceof ParticipantRuntimeCommandSendError ||
+        error instanceof ParticipantRuntimeCommandTimeoutError
+      )
+    )
+      return false;
+    if (!this.stopped()) this.interrupt(() => this.context.onCommandFailure?.(error));
+    return true;
+  }
+
+  /** Confirm a lease only while its predecessor is still current. */
+  confirm(deadline: string): boolean {
+    if (this.stopped()) return false;
+    clearTimeout(this.timer);
+    this.deadline = Date.parse(deadline);
+    return this.arm();
+  }
+
+  /** Split deadlines beyond Node's signed 32-bit timer range and recheck on wake. */
+  private arm(): boolean {
+    if (this.deadline === undefined || this.stopped()) return false;
+    this.timer = setTimeout(() => this.arm(), Math.min(2_147_483_647, this.deadline - Date.now()));
+    this.timer.unref?.();
+    return true;
+  }
+
+  /** Retire captured publish callbacks before another task can take over. */
+  close(): void {
+    this.ended = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
+}
+
 /** Runs claim, refresh, execution, output, and completion for one task. */
 export async function runParticipantTaskClaimFlow(
   client: ParticipantTaskClaimFlowClient,
@@ -158,7 +234,6 @@ export function buildParticipantTaskClaimFlow(
   logger: ParticipantTaskClaimFlowLogger,
   input: ParticipantTaskClaimFlowInput,
 ): Effect.Effect<void, unknown> {
-  const shouldStop = (): boolean => isTaskStopped(input.cancellation);
   const debugTaskStop = (message: string): void => {
     logger.debug("runTaskClaimFlow", message, {
       participantId: context.participantId,
@@ -168,7 +243,15 @@ export function buildParticipantTaskClaimFlow(
   };
   return Effect.scoped(
     Effect.gen(function* () {
-      const claimSetup = yield* claimAndPublishInitialProgress(client, context, logger, input);
+      const lease = new TaskClaimLease(input.cancellation, context);
+      yield* Effect.addFinalizer(() => Effect.sync(() => lease.close()));
+      const claimSetup = yield* claimAndPublishInitialProgress(
+        client,
+        context,
+        logger,
+        input,
+        lease,
+      );
       if (claimSetup.type !== "claimed") {
         if (claimSetup.type === "claim_rejected") {
           return yield* Effect.fail(claimSetup.error);
@@ -206,6 +289,7 @@ export function buildParticipantTaskClaimFlow(
           buildTaskClaimRefresh(client, logger, {
             cancellation: input.cancellation,
             claimExpiresAt,
+            lease,
             claimId,
             intervalMs: input.claimRefreshMs,
             taskId: input.task.taskId,
@@ -213,20 +297,29 @@ export function buildParticipantTaskClaimFlow(
         ),
         Effect.forkScoped({ startImmediately: true }),
       );
-      if (shouldStop()) {
+      if (lease.stopped()) {
         debugTaskStop("task.cancelled_after_claim");
         return;
       }
+      /** Preserve the callback rejection for the executor even if it handles the error itself. */
+      const publish = async (event: AppendSessionEventInput) => {
+        try {
+          await client.appendEvent(event);
+        } catch (error) {
+          lease.commandFailed(error);
+          throw error;
+        }
+      };
       const executorContext: ParticipantTaskExecutorContext = {
         ...(context.controlEpoch === undefined ? {} : { controlEpoch: context.controlEpoch }),
         instanceId: context.instanceId,
         participantId: context.participantId,
         recentEvents: context.recentEvents.filter((event) => event.seq < context.lastObservedSeq),
         publishOutput: async (output) => {
-          if (shouldStop()) {
+          if (lease.stopped()) {
             return;
           }
-          await client.appendEvent(
+          await publish(
             buildTaskOutputEventInput({
               output,
               participantId: context.participantId,
@@ -236,10 +329,10 @@ export function buildParticipantTaskClaimFlow(
           );
         },
         publishProgress: async () => {
-          if (shouldStop()) {
+          if (lease.stopped()) {
             return;
           }
-          await client.appendEvent(
+          await publish(
             buildTaskProgressEventInput({
               participantId: context.participantId,
               sessionId: context.sessionId,
@@ -253,9 +346,16 @@ export function buildParticipantTaskClaimFlow(
       };
       const execution = yield* runExecutor(input.executor, executorContext);
       if (execution.type === "executor_failed") {
-        if (shouldStop()) {
+        if (lease.stopped()) {
           return;
         }
+        /** Preserve the low-level rejection unless the worker handled it. */
+        const settleFailure = (send: () => Promise<void>) =>
+          Effect.tryPromise(send).pipe(
+            Effect.catch((error) =>
+              lease.commandFailed(error.cause) ? Effect.void : Effect.fail(error),
+            ),
+          );
         // A retryable executor failure is transient, so release the claim back
         // to the claimable pool for another attempt instead of failing the
         // task terminally, which no worker could ever pick up again.
@@ -266,10 +366,10 @@ export function buildParticipantTaskClaimFlow(
             sessionId: context.sessionId,
             taskId: input.task.taskId,
           });
-          yield* Effect.tryPromise(() => client.releaseTask(input.task.taskId, claimId));
+          yield* settleFailure(() => client.releaseTask(input.task.taskId, claimId));
           return;
         }
-        yield* Effect.tryPromise(() =>
+        yield* settleFailure(() =>
           client.failTask(
             input.task.taskId,
             execution.error instanceof ParticipantTaskExecutionError
@@ -280,7 +380,7 @@ export function buildParticipantTaskClaimFlow(
         );
         return;
       }
-      if (shouldStop()) {
+      if (lease.stopped()) {
         debugTaskStop("task.cancelled_after_executor");
         return;
       }
@@ -299,7 +399,7 @@ export function buildParticipantTaskClaimFlow(
         if (!outputPublished) {
           return;
         }
-        if (shouldStop()) {
+        if (lease.stopped()) {
           debugTaskStop("task.cancelled_after_output");
           return;
         }
@@ -309,7 +409,8 @@ export function buildParticipantTaskClaimFlow(
       ).pipe(
         Effect.catch((error) =>
           Effect.sync(() => {
-            logCompletionTransportFailed(logger, context, input.task.taskId, error);
+            if (!lease.commandFailed(error.cause))
+              logCompletionTransportFailed(logger, context, input.task.taskId, error);
           }),
         ),
       );
@@ -322,8 +423,9 @@ function claimAndPublishInitialProgress(
   context: ParticipantTaskClaimFlowContext,
   logger: ParticipantTaskClaimFlowLogger,
   input: ParticipantTaskClaimFlowInput,
+  lease: TaskClaimLease,
 ): Effect.Effect<ClaimSetupOutcome, never> {
-  if (isTaskStopped(input.cancellation)) {
+  if (lease.stopped()) {
     return Effect.succeed({ type: "cancelled" });
   }
   return Effect.gen(function* () {
@@ -333,6 +435,7 @@ function claimAndPublishInitialProgress(
     }).pipe(
       Effect.match({
         onFailure: (error): ClaimSetupOutcome => {
+          if (lease.commandFailed(error)) return { type: "setup_failed" };
           // A correlated command rejection means the server refused this
           // runner's claim, not that the transport hiccuped. Escalate it so a
           // runner that cannot claim is visible instead of debug-only quiet.
@@ -360,18 +463,16 @@ function claimAndPublishInitialProgress(
           task ? { task, type: "claimed" } : { type: "claim_not_won" },
       }),
     );
-    if (claimOutcome.type === "claim_rejected" || claimOutcome.type === "claim_transport_unknown") {
-      return claimOutcome;
-    }
     if (claimOutcome.type === "claim_not_won") {
       logger.debug("runTaskClaimFlow", "task.claim_not_won", {
         participantId: context.participantId,
         sessionId: context.sessionId,
         taskId: input.task.taskId,
       });
-      return claimOutcome;
     }
-    if (isTaskStopped(input.cancellation)) {
+    if (claimOutcome.type !== "claimed") return claimOutcome;
+    const deadline = claimOutcome.task.claimExpiresAt;
+    if (isValidClaimDeadline(deadline) ? !lease.confirm(deadline) : lease.stopped()) {
       return { type: "cancelled" } as const;
     }
     const progressPublished = yield* Effect.tryPromise(() =>
@@ -385,6 +486,7 @@ function claimAndPublishInitialProgress(
     ).pipe(
       Effect.match({
         onFailure: (error) => {
+          if (lease.commandFailed(error.cause)) return false;
           logger.debug("runTaskClaimFlow", "task.setup_failed_before_executor", {
             error: error instanceof Error ? error.message : "Unknown setup error",
             participantId: context.participantId,
@@ -437,7 +539,8 @@ function buildTaskClaimRefresh(
   logger: ParticipantTaskClaimFlowLogger,
   input: {
     readonly cancellation: TaskCancellationContext;
-    readonly claimExpiresAt: string | null;
+    readonly lease: TaskClaimLease;
+    readonly claimExpiresAt: string;
     readonly claimId: string;
     readonly intervalMs: number;
     readonly taskId: string;
@@ -450,7 +553,7 @@ function buildTaskClaimRefresh(
     let consecutiveFailures = 0;
     let currentClaimExpiresAt = input.claimExpiresAt;
     let clampReported = false;
-    while (!isTaskStopped(input.cancellation)) {
+    while (!input.lease.stopped()) {
       // The configured interval is clamped against the server lease deadline
       // so a claimRefreshMs at or above the lease TTL cannot silently open a
       // duplicate-execution window between refresh ticks.
@@ -465,7 +568,7 @@ function buildTaskClaimRefresh(
         });
       }
       yield* sleepUnrefEffect(delayMs);
-      if (isTaskStopped(input.cancellation)) {
+      if (input.lease.stopped()) {
         return;
       }
       const refreshOutcome = yield* Effect.tryPromise(() =>
@@ -479,26 +582,26 @@ function buildTaskClaimRefresh(
               error: error instanceof Error ? error.message : "Unknown refresh error",
               taskId: input.taskId,
             });
-            return "failed" as const;
+            return { refreshError: error.cause };
           }),
         ),
       );
-      if (refreshOutcome === "failed") {
-        if (
-          consecutiveFailures >= maxConsecutiveRefreshFailures ||
-          isClaimLeaseExpired(currentClaimExpiresAt)
-        ) {
+      if (refreshOutcome && "refreshError" in refreshOutcome) {
+        if (input.lease.stopped()) return;
+        if (consecutiveFailures >= maxConsecutiveRefreshFailures) {
           logger.debug("runTaskClaimFlow", "task.claim_refresh_failure_budget_exhausted", {
             consecutiveFailures,
             maxConsecutiveRefreshFailures,
             taskId: input.taskId,
           });
-          input.cancellation.abortActive();
+          if (!input.lease.commandFailed(refreshOutcome.refreshError))
+            input.cancellation.abortActive();
           return;
         }
         continue;
       }
       if (refreshOutcome === null) {
+        if (input.lease.stopped()) return;
         logger.debug("runTaskClaimFlow", "task.claim_refresh_rejected", {
           taskId: input.taskId,
         });
@@ -506,14 +609,10 @@ function buildTaskClaimRefresh(
         return;
       }
       consecutiveFailures = 0;
+      // A missing deadline cannot replace the last confirmed one.
+      if (!isValidClaimDeadline(refreshOutcome.claimExpiresAt)) return;
+      if (!input.lease.confirm(refreshOutcome.claimExpiresAt)) return;
       currentClaimExpiresAt = refreshOutcome.claimExpiresAt;
-      if (isClaimLeaseExpired(refreshOutcome.claimExpiresAt)) {
-        logger.debug("runTaskClaimFlow", "task.claim_refresh_lease_expired", {
-          taskId: input.taskId,
-        });
-        input.cancellation.abortActive();
-        return;
-      }
     }
   });
 }
@@ -554,17 +653,4 @@ function normalizeRuntimeError(error: unknown): Error {
 /** Narrows unknown values to plain records for error normalization. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-/** Checks whether cancellation has made the current task flow stop publishing visible outputs. */
-function isTaskStopped(cancellation: TaskCancellationContext): boolean {
-  return cancellation.signal.aborted || cancellation.isCancelled();
-}
-
-function isClaimLeaseExpired(claimExpiresAt: string | null): boolean {
-  if (!claimExpiresAt) {
-    return false;
-  }
-  const claimExpiresAtMs = Date.parse(claimExpiresAt);
-  return Number.isFinite(claimExpiresAtMs) && claimExpiresAtMs <= Date.now();
 }

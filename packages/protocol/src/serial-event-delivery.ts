@@ -169,12 +169,32 @@ export class SerialEventDelivery<TEvent extends SequencedDeliveryEvent> {
   private readonly settlementWaiters = new Set<() => void>();
   private stopping = false;
 
-  constructor(private readonly options: SerialEventDeliveryOptions<TEvent>) {
+  /** Queue new frames immediately, but keep them behind a retiring handler snapshot. */
+  private waitingForPrevious: SerialEventDelivery<TEvent> | null = null;
+
+  /** Resume this queue once the prior snapshot, including timed-out handlers, settles. */
+  private readonly resume = (): void => {
+    this.waitingForPrevious = null;
+    void this.drain();
+    this.maybeNotifySettlement();
+  };
+
+  /** Passing the previous queue retires it while the replacement admits bounded work. */
+  constructor(
+    private readonly options: SerialEventDeliveryOptions<TEvent>,
+    previous?: SerialEventDelivery<TEvent>,
+  ) {
     assertPositiveFiniteBound("handlerTimeoutMs", options.handlerTimeoutMs);
     assertPositiveFiniteBound("maxQueueSize", options.maxQueueSize);
     assertPositiveFiniteBound("maxQueueBytes", options.maxQueueBytes);
     this.lastHandledSeq = options.initialSeq;
     this.lastReceivedSeq = options.initialSeq;
+    previous?.stop();
+    const active = previous?.waitingForPrevious ?? previous;
+    if (active && !active.isSettled()) {
+      this.waitingForPrevious = active;
+      active.settlementWaiters.add(this.resume);
+    }
   }
 
   /** Returns the queue, handler, and handled-cursor state without exposing internals. */
@@ -299,6 +319,9 @@ export class SerialEventDelivery<TEvent extends SequencedDeliveryEvent> {
    * this before replaying so a timed-out handler cannot overlap its replay.
    */
   waitForSettlement(): Promise<void> {
+    if (this.stopping && this.waitingForPrevious) {
+      return this.waitingForPrevious.waitForSettlement();
+    }
     if (this.isSettled()) {
       return Promise.resolve();
     }
@@ -310,6 +333,14 @@ export class SerialEventDelivery<TEvent extends SequencedDeliveryEvent> {
   /** Stops new admission and discards work behind the active handler snapshot. */
   stop(): void {
     this.stopping = true;
+    // A succession of dropped sockets must not retain a chain of idle queues.
+    if (this.waitingForPrevious) {
+      this.waitingForPrevious.settlementWaiters.delete(this.resume);
+      for (const resolve of this.settlementWaiters) {
+        this.waitingForPrevious.settlementWaiters.add(resolve);
+      }
+      this.settlementWaiters.clear();
+    }
     if (!this.draining) {
       this.clearQueue();
     }
@@ -326,12 +357,12 @@ export class SerialEventDelivery<TEvent extends SequencedDeliveryEvent> {
 
   /** Runs at most one queue drain and preserves item order across async handlers. */
   private async drain(): Promise<void> {
-    if (this.draining || this.halted || this.stopping) {
+    if (this.waitingForPrevious || this.draining || this.halted || this.stopping) {
       return;
     }
     this.draining = true;
     try {
-      while (this.queue.length > 0) {
+      while (!this.halted && !this.stopping && this.queue.length > 0) {
         const item = this.queue[0];
         if (!item) {
           return;
@@ -385,9 +416,6 @@ export class SerialEventDelivery<TEvent extends SequencedDeliveryEvent> {
           handlerCount: handlers.length,
           kind: "event-handled",
         });
-        if (this.stopping) {
-          return;
-        }
       }
     } finally {
       this.activeDeliverySeq = null;
@@ -425,7 +453,12 @@ export class SerialEventDelivery<TEvent extends SequencedDeliveryEvent> {
 
   /** Returns whether no drain and no timed-out invocation remain outstanding. */
   private isSettled(): boolean {
-    return !this.draining && this.activeDeliverySeq === null && this.pendingSettlements.size === 0;
+    return (
+      !this.waitingForPrevious &&
+      !this.draining &&
+      this.activeDeliverySeq === null &&
+      this.pendingSettlements.size === 0
+    );
   }
 
   /** Resolves settlement waiters once the delivery machine is fully settled. */

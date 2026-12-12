@@ -157,6 +157,69 @@ Replay-consuming subscriptions must exist before the participant socket opens.
 Register them in `onClientReady`. Use `onReplayComplete` only for setup that
 must run after every historical event handler has completed. Replayed claimable
 tasks remain buffered until the asynchronous `onReplayComplete` hook succeeds.
+A connection that closes or pauses before the hook starts skips that hook.
+
+With `once: true`, the worker exits when it reaches idle after replay. It waits
+for accepted tasks through the final command reply, including live tasks that
+arrive during the drain. A busy stream can delay exit indefinitely. Explicit
+stop and terminal pause still interrupt work under the shutdown deadline.
+
+A retryable executor failure releases the task. A new eligible release or
+expiry event can queue one retry for that task, even before the previous
+claim finishes. The first retry can run immediately. Further consecutive
+failures delay the next attempt by 100 ms, then 200 ms, doubling up to
+2 seconds. Other tasks can run during the delay. The worker forgets the
+delay history after 2 seconds without a new attempt once the delay ends.
+Cancellation, completion, failure or a competing claim removes the waiting
+retry. A pending retry keeps a one-shot worker alive.
+
+The worker compares the last confirmed `claimExpiresAt` with its local clock.
+Keep the worker and server clocks in sync. An expired claim starts no work.
+A renewal must arrive before the previous deadline, even if the refresh
+request is still in flight. At expiry the worker aborts the executor signal
+and suppresses further progress, output, completion, failure and release
+commands. Already sent commands can still take effect. Executors must honor
+the signal to stop their own side effects.
+
+A one-shot worker rejects after bounded cleanup on lease timeout. A continuous
+worker stays available. It needs a new eligible task event to retry the lost
+claim. An overdue refresh reply cannot restart it.
+
+When a task command fails to send, the server refuses it or the reply times out,
+`runParticipantRuntime` stops that task. A one-shot run rejects after bounded
+cleanup. A continuous worker reports the error once through `onError` and
+can take other tasks. This includes progress and output sent from the
+executor. A failed publish does not trigger a separate `task.fail`.
+The worker never resubmits a command whose outcome is unknown.
+
+Lease refresh has its own budget. Three consecutive refresh failures
+trigger the same handling. A timely renewal resets the count. A successful
+claim or refresh response with `task: null` stops that task without reporting
+a command error. On refresh, `runParticipantRuntime` also stops immediately
+when the gateway reports `task_claim_lost`. Older gateways send the exact
+message "Task claim is missing, expired, or terminal" without a reason.
+The worker treats that reply the same way. A different reason takes
+precedence over the message. Standalone clients keep their existing error
+handling for these replies.
+
+If the connection fails during a claim, execution or completion,
+`runParticipantRuntime` in one-shot mode aborts active work, waits up to
+`shutdownTimeoutMs` for it to settle and rejects. The server may have applied
+a command before the reply was lost. The worker does not resubmit it. Check
+the task's current state before deciding what to do next. Disconnects before
+the worker accepts work can still reconnect.
+
+A task remains active until its local claim flow settles. If the connection
+closes immediately after the final reply, the worker can still reject before
+it finishes processing that reply.
+
+When shutdown interrupts active work, adapter cleanups share the worker's
+deadline. A timeout lists `cleanup` in `pendingPhases` if a callback is still
+pending. An interrupted run can report both errors in an `AggregateError`.
+The cleanup stack continues in reverse order while the host stays alive.
+Later callbacks wait for the current one even after timeout. A pending
+callback that never settles blocks those later callbacks. Late failures
+go to `onError`.
 
 ```ts
 await runParticipantRuntime({
@@ -250,7 +313,10 @@ provide exactly-once effects or increase any delivery limit.
 Participant and observer handlers run serially in event sequence order. The
 handled cursor advances only after every handler in that event's snapshot
 completes. A synchronous throw, asynchronous rejection, or timeout keeps the
-handled cursor fixed and prevents later delivery.
+handled cursor fixed and prevents later delivery. A replacement WebSocket can
+open while the previous handler is still running. Its callbacks and replay
+completion wait for that handler to settle, even if the handler timed out or
+another socket replaced it.
 
 Delivery is at least once across reconnects and process restarts. Handler code
 that calls external systems must therefore make side effects idempotent using a
@@ -302,7 +368,9 @@ When `cursorStore.read()` returns a non-null sequence, that durable value is the
 authoritative startup resume point even when it is below configured `afterSeq`.
 `afterSeq` seeds startup only when the store is empty or absent. Cursor writes
 are serialized and coalesced, and `lastPersistedSeq` advances only after the
-store acknowledges the write.
+store acknowledges the write. If the event count reaches the write threshold
+as a previous write settles, the client still writes the newer progress.
+A stop requested inside `write()` joins that write.
 
 The cursor store must implement `write(seq)` as an atomic maximum operation,
 such as `stored = max(stored, seq)`. A write that exceeds its client deadline
@@ -319,7 +387,27 @@ events never enter recent-event context or durable progress.
 `close()` remains an immediate stop signal with a best-effort cursor flush. Use
 `closeAndWait()` when the host can await shutdown. It waits, under one overall
 deadline, for the active event handler to settle, the socket to close, and the
-final serialized cursor write to be acknowledged.
+final serialized cursor write to be acknowledged. This includes handlers on
+replaced connections.
+
+The client saves already handled events while it waits for a running handler.
+If the handler finishes in time, the client also saves its new progress.
+If a write cycle was running when shutdown began, the client waits for it.
+Pending progress then gets one final cycle with the configured attempt limit,
+even when `closeAndWait()` runs inside the persistence error callback.
+A retry uses the latest handled sequence and shares the cycle's remaining
+attempts. If the handler advances beyond the last attempted sequence, the
+new progress gets a fresh cycle within the same deadline.
+
+Exhausting the final cycle rejects shutdown as `incomplete`. The overall
+deadline stops further retries and rejects shutdown as `timeout`. Repeated
+calls share one result, including calls from `onClose`. The error's
+`pendingPhases` lists only work still outstanding. The `cursor` phase
+requires handled progress that the store has yet to acknowledge.
+
+A store write already in progress can still finish later. After the shutdown
+deadline, a handler timer no longer keeps Node running. If the host stays
+alive, the handler still receives its timeout signal.
 
 For lower-level startup that needs the same subscriber-first ordering, use
 `ParticipantRuntimeClient.create()`, register handlers, then call `open()`.
